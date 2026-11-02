@@ -1,0 +1,4 @@
+MLDIS on Render: use docs/RENDER-DEPLOYMENT.md.
+The app service is Node.js; build: npm install --include=dev && npm run build; start: npm start; health check: /api/health.
+Deploy MySQL as a separate private Docker service from https://github.com/render-examples/mysql and attach a persistent disk at /var/lib/mysql (10 GB).
+Do not expose MySQL publicly. Configure DB_HOST with the Render private hostname and DB_PORT=3306.
