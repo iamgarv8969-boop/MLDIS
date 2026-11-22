@@ -95,3 +95,5 @@ button.mobile-menu { display: none; }
   .search-clear{width:19px;height:19px}
   .global-search-results{left:auto;right:0;width:min(390px,calc(100vw - 24px));}
 }
+
+.schedule-delete-button{color:#c45b58;border-color:#f1dedd;background:#fff}.schedule-delete-button:hover{background:#fff4f3;color:#a83f3a;border-color:#e9c5c2}.table-actions{display:flex;align-items:center;gap:6px;white-space:nowrap}

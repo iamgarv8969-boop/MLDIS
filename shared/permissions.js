@@ -27,6 +27,10 @@ export function canAcceptBillPayments(role) {
 /** Only administrators can open the organisation-wide schedule roster. */
 export const SCHEDULE_ADMIN_ROLES = Object.freeze(['Admin']);
 
-export function canAccessScheduleRoster(role) {
+export function canManageSchedules(role) {
   return SCHEDULE_ADMIN_ROLES.includes(role);
+}
+
+export function canAccessScheduleRoster(role) {
+  return canManageSchedules(role);
 }

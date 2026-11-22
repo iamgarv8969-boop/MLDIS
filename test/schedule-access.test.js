@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { initialData } from '../src/data.js';
 import { filterSchedulesForUser, isScheduleAssignedToUser } from '../shared/schedule-access.js';
-import { canAccessScheduleRoster } from '../shared/permissions.js';
+import { canAccessScheduleRoster, canManageSchedules } from '../shared/permissions.js';
 
 const clone = (value) => structuredClone(value);
 
@@ -62,4 +62,11 @@ test('Only Admin can open the organisation-wide schedule page', () => {
 
 test('Non-admin role without an authenticated profile receives no schedule rows', () => {
   assert.deepEqual(filterSchedulesForUser(initialData, null), []);
+});
+
+test('Only Admin can create, update or delete schedules', () => {
+  assert.equal(canManageSchedules('Admin'), true);
+  for (const role of ['Registration', 'Doctor', 'Lab Technician', 'Dispensary Staff', 'Store Manager', 'Billing Clerk', 'Patient']) {
+    assert.equal(canManageSchedules(role), false, `${role} must not manage schedules`);
+  }
 });

@@ -4,6 +4,10 @@ A React/Vite clinical operations dashboard with an Express.js API and a MySQL re
 
 > **Demo / safety notice:** use synthetic data only. This project is not a certified medical records system and is not ready for live patient care. Read the production-hardening section before exposing it to a network.
 
+## Schedule management
+
+Administrators can add, edit and delete staff/doctor shift entries from **Schedules**. Edit opens a prefilled form for assignee, weekday, shift hours, location and status. Delete requires confirmation and removes the shift from the assigned user’s personal schedule. Schedule create/update/delete APIs remain restricted to Admin; non-admin accounts can only view their own assigned shifts. See `docs/SCHEDULE-MANAGEMENT.md`.
+
 ## Features
 
 - Role-based accounts: Admin, Registration (Registration Staff), Doctor, Lab Technician, Dispensary Staff, Store Manager, Billing Clerk, and Patient.

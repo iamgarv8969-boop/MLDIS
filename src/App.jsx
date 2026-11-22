@@ -4,8 +4,8 @@ import {
   Bell, CalendarDays, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight,
   ClipboardCheck, Clock3, Copy, CreditCard, Download, FileBarChart2, FileCheck2,
   FilePlus2, FlaskConical, HeartPulse, Hospital, LayoutDashboard, ListFilter,
-  LogOut, Menu, MoreHorizontal, Package, PackagePlus, Pill, Plus, Printer, Search,
-  Settings2, ShieldCheck, ShoppingCart, Stethoscope, Syringe, Truck, UserCog,
+  LogOut, Menu, MoreHorizontal, Package, PackagePlus, Pencil, Pill, Plus, Printer, Search,
+  Settings2, ShieldCheck, ShoppingCart, Stethoscope, Syringe, Trash2, Truck, UserCog,
   UserPlus, Users, Wallet, X, Zap
 } from 'lucide-react';
 import { initialData, roles } from './data.js';
@@ -83,6 +83,22 @@ const makeId = (prefix, list) => {
   }, 0);
   return `${prefix}${String(max + 1).padStart(3, '0')}`;
 };
+
+function scheduleProfileRef(schedule, users = [], db = {}) {
+  if (!schedule) return '';
+  if (schedule.doctorId) return `doctor:${schedule.doctorId}`;
+  if (schedule.staffId) return `staff:${schedule.staffId}`;
+  const linkedUser = users.find((user) => String(user.id) === String(schedule.userId || ''));
+  if (linkedUser?.doctorId) return `doctor:${linkedUser.doctorId}`;
+  if (linkedUser?.staffId) return `staff:${linkedUser.staffId}`;
+  const normalizedName = String(schedule.name || '').toLowerCase().replace(/^dr\.?\s*/, '').replace(/[^a-z0-9]+/g, ' ').trim();
+  if (schedule.role === 'Doctor') {
+    const doctor = (db.doctors || []).find((row) => String(row.name || '').toLowerCase().replace(/^dr\.?\s*/, '').replace(/[^a-z0-9]+/g, ' ').trim() === normalizedName);
+    if (doctor) return `doctor:${doctor.id}`;
+  }
+  const staff = (db.staff || []).find((row) => String(row.name || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim() === normalizedName && String(row.role || '') === String(schedule.role || ''));
+  return staff ? `staff:${staff.id}` : '';
+}
 const initials = (name = '') => name.split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]).join('').toUpperCase();
 const escapeHtml = (value = '') => String(value).replace(/[&<>\"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', "'": '&#39;' }[char]));
 
@@ -219,7 +235,7 @@ function App() {
   }, [activePage, role]);
 
   useEffect(() => {
-    if (!authToken || currentUser?.role !== 'Admin' || activePage !== 'administration') return undefined;
+    if (!authToken || currentUser?.role !== 'Admin' || !['administration', 'schedules'].includes(activePage)) return undefined;
     let cancelled = false;
     setUsersLoading(true);
     fetch('/api/v1/users', { headers: { Authorization: `Bearer ${authToken}` } })
@@ -698,6 +714,24 @@ function App() {
     } catch (error) { notify(error.message, 'error'); }
   };
 
+  const deleteSchedule = async (schedule) => {
+    if (role !== 'Admin') { notify('Only Admin can delete schedules.', 'error'); return; }
+    if (!window.confirm(`Delete the schedule for ${schedule.name} (${schedule.day}, ${schedule.time})? This cannot be undone.`)) return;
+    try {
+      const response = await fetch(`/api/v1/schedules/${encodeURIComponent(schedule.id)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${authToken}`, 'If-Match': `\"${versionRef.current}\"` },
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.error || 'Could not delete schedule.');
+      versionRef.current = Number(response.headers.get('X-State-Version') || result.stateVersion || versionRef.current + 1);
+      setDb((previous) => previous ? { ...previous, schedules: previous.schedules.filter((row) => String(row.id) !== String(schedule.id)) } : previous);
+      notify(`Schedule ${schedule.id} deleted.`);
+    } catch (error) {
+      notify(error.message || 'Could not delete schedule.', 'error');
+    }
+  };
+
   const handleFormSave = async (event) => {
     event.preventDefault();
     const form = Object.fromEntries(new FormData(event.currentTarget).entries());
@@ -816,17 +850,45 @@ function App() {
         ? db.doctors.find((row) => String(row.id) === profileId)
         : profileType === 'staff' ? db.staff.find((row) => String(row.id) === profileId) : null;
       const linkedAccount = profileType === 'doctor'
-        ? users.find((user) => String(user.doctorId || '') === profileId && user.status === 'Active')
-        : users.find((user) => String(user.staffId || '') === profileId && user.status === 'Active');
-      if (!profile || !linkedAccount) { notify('Select an active login account linked to a staff or doctor profile.', 'error'); return; }
+        ? users.find((user) => String(user.doctorId || '') === profileId && (user.status === 'Active' || String(user.id) === String(modal.item?.userId || '')))
+        : users.find((user) => String(user.staffId || '') === profileId && (user.status === 'Active' || String(user.id) === String(modal.item?.userId || '')));
+      if (!profile || !linkedAccount) { notify('Select a valid login account linked to the selected staff or doctor profile.', 'error'); return; }
       const scheduleRole = profileType === 'doctor' ? 'Doctor' : profile.role;
-      mutate((data) => data.schedules.unshift({
-        id: makeId('SCH-', data.schedules), name: profile.name, role: scheduleRole,
-        department: profile.department || form.department || '', day: form.day, time: form.time,
-        location: form.location, status: 'Scheduled', userId: linkedAccount.id,
-        staffId: profileType === 'staff' ? profile.id : '', doctorId: profileType === 'doctor' ? profile.id : '',
-      }));
-      setModal(null); notify(`Schedule assigned to ${profile.name}.`);
+      const schedulePayload = {
+        name: profile.name,
+        role: scheduleRole,
+        department: profile.department || '',
+        day: String(form.day || '').trim(),
+        time: String(form.time || '').trim(),
+        location: String(form.location || '').trim(),
+        status: String(form.status || 'Scheduled').trim(),
+        userId: linkedAccount.id,
+        staffId: profileType === 'staff' ? profile.id : '',
+        doctorId: profileType === 'doctor' ? profile.id : '',
+      };
+      if (!schedulePayload.day || !schedulePayload.time) { notify('Weekday and shift hours are required.', 'error'); return; }
+      if (modal.item) {
+        try {
+          const response = await fetch(`/api/v1/schedules/${encodeURIComponent(modal.item.id)}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}`, 'If-Match': `\"${versionRef.current}\"` },
+            body: JSON.stringify(schedulePayload),
+          });
+          const result = await response.json().catch(() => ({}));
+          if (!response.ok) throw new Error(result.error || 'Could not update schedule.');
+          versionRef.current = Number(response.headers.get('X-State-Version') || result.stateVersion || versionRef.current + 1);
+          setDb((previous) => previous ? { ...previous, schedules: previous.schedules.map((row) => String(row.id) === String(modal.item.id) ? result.item : row) } : previous);
+          setModal(null);
+          notify(`Schedule updated for ${profile.name}.`);
+        } catch (error) {
+          notify(error.message || 'Could not update schedule.', 'error');
+        }
+      } else {
+        mutate((data) => data.schedules.unshift({
+          id: makeId('SCH-', data.schedules), ...schedulePayload,
+        }));
+        setModal(null); notify(`Schedule assigned to ${profile.name}.`);
+      }
     } else if (modal.type === 'settings') {
       mutate((data) => { data.config.taxPercent = Number(form.taxPercent); data.config.discountPercent = Number(form.discountPercent); data.config.hospitalName = form.hospitalName; });
       setModal(null); notify('Billing configuration saved.');
@@ -888,7 +950,7 @@ function App() {
         {activePage === 'dispensary' && <DispensaryPage db={db} role={role} initialTab={dispensaryInitialTab} searchMatches={matches} issuePrescription={issuePrescription} openMedicine={(item) => setModal({ type: 'medicine', item })} openNewMedicine={() => setModal({ type: 'medicine' })} requestRefill={requestRefill} mutate={mutate} notify={notify} />}
         {activePage === 'store' && <StorePage db={db} initialTab={storeInitialTab} searchMatches={matches} fulfillRequisition={fulfillRequisition} mutate={mutate} notify={notify} openCentralStock={() => setModal({ type: 'centralStock' })} />}
         {activePage === 'billing' && canAccessBillingPage(role) && <BillingPage db={db} role={role} searchMatches={matches} billFilter={billFilter} setBillFilter={setBillFilter} onPay={(bill) => setModal({ type: 'payment', item: bill })} generateDuplicate={generateDuplicate} notify={notify} />}
-        {activePage === 'schedules' && role === 'Admin' && <SchedulesPage db={db} searchMatches={matches} openNew={() => setModal({ type: 'schedule' })} />}
+        {activePage === 'schedules' && role === 'Admin' && <SchedulesPage db={db} searchMatches={matches} openNew={() => setModal({ type: 'schedule' })} openEdit={(item) => setModal({ type: 'schedule', item })} onDelete={deleteSchedule} />}
         {activePage === 'administration' && <AdministrationPage db={db} users={users} usersLoading={usersLoading} currentUser={currentUser} openStaff={() => setModal({ type: 'staff' })} openAccount={() => setModal({ type: 'account' })} openDepartment={() => setModal({ type: 'department' })} openSettings={() => setModal({ type: 'settings' })} updateAccountStatus={updateAccountStatus} resetAccountPassword={resetAccountPassword} deleteAccount={deleteAccount} />}
 
         <footer className="page-footer"><span>© {new Date().getFullYear()} MediLab Clinical Centre <span className="footer-dot">•</span> MLDIS v1.0</span><span><span className="footer-status" /> Local demo environment <span className="footer-dot">•</span> Not for live patient care</span></footer>
@@ -1285,11 +1347,38 @@ function PersonalSchedulePanel({ db, role, currentUser }) {
   return <section className="panel full-panel"><div className="table-panel-heading"><div><h3>My work schedule</h3><p>Only shifts assigned to your linked staff or doctor profile are shown</p></div><span className="count-chip">{schedules.length} shifts</span></div><div className="table-wrap"><table className="data-table"><thead><tr><th>Day</th><th>Shift hours</th><th>Department</th><th>Location</th><th>Status</th></tr></thead><tbody>{schedules.map((schedule) => <tr key={schedule.id}><td><strong>{schedule.day || '—'}</strong></td><td><span className="time-chip"><Clock3 size={13}/>{schedule.time || 'Not set'}</span></td><td>{schedule.department || '—'}</td><td>{schedule.location || '—'}</td><td><StatusBadge>{schedule.status || 'Scheduled'}</StatusBadge></td></tr>)}{schedules.length === 0 && <tr><td colSpan="5"><EmptyState title="No schedule assigned yet" detail="Your administrator has not assigned a shift to your account. Contact Admin if you think this is incorrect."/></td></tr>}</tbody></table></div></section>;
 }
 
-function SchedulesPage({ db, searchMatches, openNew }) {
+function SchedulesPage({ db, searchMatches, openNew, openEdit, onDelete }) {
   const [day, setDay] = useState('All days');
   const days = ['All days', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
   const schedules = db.schedules.filter((s) => (day === 'All days' || s.day === day) && searchMatches(s.name, s.role, s.department, s.day, s.location));
-  return <><div className="schedule-banner"><div className="schedule-banner-icon"><CalendarDays size={21}/></div><div><h3>Admin schedule roster</h3><p>Only Admin can view the complete staff rota. Each staff member sees only their own assigned shifts on their dashboard.</p></div><div className="schedule-date"><strong>{humanDate(todayISO())}</strong><span>Current workspace date</span></div></div><div className="panel full-panel"><div className="table-panel-heading"><div><h3>Staff & doctor schedules</h3><p>Filter the rota by weekday, department or staff member</p></div><button className="button button-primary" onClick={openNew}><Plus size={16}/> Add schedule</button></div><div className="filter-toolbar compact-toolbar"><div className="filter-tabs">{days.map((d) => <button key={d} className={day === d ? 'selected' : ''} onClick={() => setDay(d)}>{d}</button>)}</div></div><div className="table-wrap"><table className="data-table"><thead><tr><th>Staff member</th><th>Role</th><th>Department</th><th>Day</th><th>Shift hours</th><th>Location</th><th>Status</th></tr></thead><tbody>{schedules.map((s) => <tr key={s.id}><td><div className="person-cell"><Avatar name={s.name} size="sm"/><span><strong>{s.name}</strong><small>{s.id}</small></span></div></td><td>{s.role}</td><td>{s.department}</td><td>{s.day}</td><td><span className="time-chip"><Clock3 size={13}/>{s.time}</span></td><td>{s.location}</td><td><StatusBadge>{s.status}</StatusBadge></td></tr>)}{schedules.length === 0 && <tr><td colSpan="7"><EmptyState title="No schedule entries found" detail="Change the weekday or add a new schedule."/></td></tr>}</tbody></table></div><div className="table-footer"><span><strong>{schedules.length}</strong> rota entries shown</span><span className="table-footer-note">Availability should be confirmed before patient booking.</span></div></div><div className="schedule-coverage"><div><span className="coverage-icon doctors"><Stethoscope size={16}/></span><span><strong>{db.schedules.filter((s) => s.role === 'Doctor').length}</strong><small>Doctor shifts listed</small></span></div><div><span className="coverage-icon lab"><FlaskConical size={16}/></span><span><strong>{db.schedules.filter((s) => s.role === 'Lab Technician').length}</strong><small>Lab shifts listed</small></span></div><div><span className="coverage-icon pharmacy"><Pill size={16}/></span><span><strong>{db.schedules.filter((s) => s.role === 'Dispensary Staff').length}</strong><small>Dispensary shifts listed</small></span></div><div><span className="coverage-icon admin"><UserCog size={16}/></span><span><strong>{db.schedules.length}</strong><small>Total schedule entries</small></span></div></div></>;
+  return <>
+    <div className="schedule-banner">
+      <div className="schedule-banner-icon"><CalendarDays size={21}/></div>
+      <div><h3>Admin schedule roster</h3><p>Only Admin can view and manage the complete staff rota. Each staff member sees only their own assigned shifts on their dashboard.</p></div>
+      <div className="schedule-date"><strong>{humanDate(todayISO())}</strong><span>Current workspace date</span></div>
+    </div>
+    <div className="panel full-panel">
+      <div className="table-panel-heading"><div><h3>Staff & doctor schedules</h3><p>Filter the rota by weekday, department or staff member</p></div><button className="button button-primary" onClick={openNew}><Plus size={16}/> Add schedule</button></div>
+      <div className="filter-toolbar compact-toolbar"><div className="filter-tabs">{days.map((d) => <button key={d} className={day === d ? 'selected' : ''} onClick={() => setDay(d)}>{d}</button>)}</div></div>
+      <div className="table-wrap"><table className="data-table">
+        <thead><tr><th>Staff member</th><th>Role</th><th>Department</th><th>Day</th><th>Shift hours</th><th>Location</th><th>Status</th><th>Actions</th></tr></thead>
+        <tbody>{schedules.map((s) => <tr key={s.id}>
+          <td><div className="person-cell"><Avatar name={s.name} size="sm"/><span><strong>{s.name}</strong><small>{s.id}</small></span></div></td>
+          <td>{s.role}</td><td>{s.department || '—'}</td><td>{s.day || '—'}</td>
+          <td><span className="time-chip"><Clock3 size={13}/>{s.time || 'Not set'}</span></td>
+          <td>{s.location || '—'}</td><td><StatusBadge>{s.status || 'Scheduled'}</StatusBadge></td>
+          <td><div className="table-actions"><button type="button" className="icon-button tiny" title={`Edit schedule ${s.id}`} aria-label={`Edit schedule ${s.id}`} onClick={() => openEdit(s)}><Pencil size={14}/></button><button type="button" className="icon-button tiny schedule-delete-button" title={`Delete schedule ${s.id}`} aria-label={`Delete schedule ${s.id}`} onClick={() => onDelete(s)}><Trash2 size={14}/></button></div></td>
+        </tr>)}{schedules.length === 0 && <tr><td colSpan="8"><EmptyState title="No schedule entries found" detail="Change the weekday or add a new schedule."/></td></tr>}</tbody>
+      </table></div>
+      <div className="table-footer"><span><strong>{schedules.length}</strong> rota entries shown</span><span className="table-footer-note">Use Edit to change assignment or shift details. Deleting a schedule removes it from the assignee's personal schedule.</span></div>
+    </div>
+    <div className="schedule-coverage">
+      <div><span className="coverage-icon doctors"><Stethoscope size={16}/></span><span><strong>{db.schedules.filter((s) => s.role === 'Doctor').length}</strong><small>Doctor shifts listed</small></span></div>
+      <div><span className="coverage-icon lab"><FlaskConical size={16}/></span><span><strong>{db.schedules.filter((s) => s.role === 'Lab Technician').length}</strong><small>Lab shifts listed</small></span></div>
+      <div><span className="coverage-icon pharmacy"><Pill size={16}/></span><span><strong>{db.schedules.filter((s) => s.role === 'Dispensary Staff').length}</strong><small>Dispensary shifts listed</small></span></div>
+      <div><span className="coverage-icon admin"><UserCog size={16}/></span><span><strong>{db.schedules.length}</strong><small>Total schedule entries</small></span></div>
+    </div>
+  </>;
 }
 
 function AdministrationPage({ db, users, usersLoading, currentUser, openStaff, openAccount, openDepartment, openSettings, updateAccountStatus, resetAccountPassword, deleteAccount }) {
@@ -1312,8 +1401,8 @@ function AppModal({ modal, db, users = [], currentUser, onClose, onSubmit }) {
   const patient = item && modal.type === 'clinical' ? item : null;
   const labOrder = item && modal.type === 'labResult' ? item : null;
   const isMedicineEdit = modal.type === 'medicine' && !!item;
-  const titleMap = { patient: 'Register a patient', clinical: `Clinical case · ${item?.name || ''}`, labResult: `Investigation report · ${item?.id || ''}`, medicine: isMedicineEdit ? 'Edit medicine record' : 'Add medicine to inventory', staff: 'Create staff profile', account: 'Create secure login account', department: 'Add clinical department', schedule: 'Add schedule entry', settings: 'Billing configuration', centralStock: 'Receive central stock', payment: `Pay invoice · ${item?.id || ''}`, labBooking: 'Book laboratory / radiology test' };
-  const subtitleMap = { patient: 'Create a unique patient record and optionally request initial investigations.', clinical: 'Update the case summary, order a test or write a medicine prescription.', labResult: 'Enter parameter values, reference range and technician details for doctor review and verification.', medicine: 'Maintain stock quantity, reorder level, batch and pricing details.', staff: 'Create a staff directory profile without login credentials.', account: 'Creates a server-verified account, hashes its password, assigns a role and links a staff or patient record. Minimum password length: 8 characters.', department: 'Add a clinical unit to the registration and administration lists.', schedule: 'Assign a shift to one active staff or doctor login. Only Admin sees the full roster; the assigned user sees their own shift.', settings: 'Defaults apply to bills generated after this configuration is saved.', centralStock: 'Record a delivery or purchase received into the central store.', payment: 'Enter a payment amount and choose a supported demo payment method. No real bank or payment gateway is contacted.', labBooking: 'Select Patient ID, Test Code / Test Name, Booking Date and referring doctor.' };
+  const titleMap = { patient: 'Register a patient', clinical: `Clinical case · ${item?.name || ''}`, labResult: `Investigation report · ${item?.id || ''}`, medicine: isMedicineEdit ? 'Edit medicine record' : 'Add medicine to inventory', staff: 'Create staff profile', account: 'Create secure login account', department: 'Add clinical department', schedule: modal.item ? `Edit schedule · ${item?.id || ''}` : 'Add schedule entry', settings: 'Billing configuration', centralStock: 'Receive central stock', payment: `Pay invoice · ${item?.id || ''}`, labBooking: 'Book laboratory / radiology test' };
+  const subtitleMap = { patient: 'Create a unique patient record and optionally request initial investigations.', clinical: 'Update the case summary, order a test or write a medicine prescription.', labResult: 'Enter parameter values, reference range and technician details for doctor review and verification.', medicine: 'Maintain stock quantity, reorder level, batch and pricing details.', staff: 'Create a staff directory profile without login credentials.', account: 'Creates a server-verified account, hashes its password, assigns a role and links a staff or patient record. Minimum password length: 8 characters.', department: 'Add a clinical unit to the registration and administration lists.', schedule: modal.item ? 'Update the assigned staff member, weekday, shift hours, location or status. The assignee will see the updated shift on their dashboard.' : 'Assign a shift to one active staff or doctor login. Only Admin sees the full roster; the assigned user sees their own shift.', settings: 'Defaults apply to bills generated after this configuration is saved.', centralStock: 'Record a delivery or purchase received into the central store.', payment: 'Enter a payment amount and choose a supported demo payment method. No real bank or payment gateway is contacted.', labBooking: 'Select Patient ID, Test Code / Test Name, Booking Date and referring doctor.' };
   return <Modal title={titleMap[modal.type]} subtitle={subtitleMap[modal.type]} onClose={onClose} wide={['patient', 'clinical', 'labResult', 'medicine'].includes(modal.type)}>
     <form className="modal-form" noValidate={modal.type === 'account'} onSubmit={onSubmit}>
       {modal.type === 'patient' && <>
@@ -1327,12 +1416,24 @@ function AppModal({ modal, db, users = [], currentUser, onClose, onSubmit }) {
       {modal.type === 'staff' && <div className="form-grid two-col"><Field label="Full name *"><input name="name" required placeholder="Staff member name"/></Field><Field label="Email address *"><input name="email" type="email" required placeholder="staff@medilab.demo"/></Field><Field label="Workspace role *"><select name="role" required defaultValue="Registration">{roles.filter((r) => !['Admin', 'Patient'].includes(r)).map((r) => <option key={r} value={r}>{rolePortalByRole[r]?.label || r}</option>)}</select></Field><Field label="Department *"><select name="department" required defaultValue="Front desk">{['Front desk', 'General Medicine', 'Radiology', 'Pathology', 'Dispensary', 'Central Store', 'Finance', 'Administration', ...db.departments.map((d) => d.name)].filter((v, i, a) => a.indexOf(v) === i).map((d) => <option key={d}>{d}</option>)}</select></Field><div className="span-two role-note"><ShieldCheck size={15}/><span>This creates a staff directory profile only. Use “Create login” to create a password-protected account with server-enforced permissions.</span></div></div>}
       {modal.type === 'account' && <><div className="settings-callout"><div className="settings-callout-icon"><ShieldCheck size={18}/></div><div><strong>Staff / patient login account</strong><p>Blank temporary password is auto-generated and must be changed at first login. Passwords are stored as bcrypt hashes.</p></div></div><div className="form-grid two-col"><Field label="Full Name *"><input name="name" required maxLength="180" placeholder="Priya Sharma" autoComplete="name" aria-describedby="account-name-hint"/><span className="field-hint" id="account-name-hint">Enter the person's full name. Letters, spaces, hyphens and apostrophes are allowed.</span></Field><Field label="Work Email *"><input name="email" type="email" required maxLength="254" placeholder="priya@mldis.health" autoComplete="email"/></Field><Field label="Contact No *"><input name="contactNo" type="tel" inputMode="numeric" autoComplete="tel-national" required minLength="10" maxLength="10" pattern="[0-9]{10}" title="Enter exactly 10 digits. Do not include +91, spaces or symbols." placeholder="9876543210"/><span className="field-hint">Enter exactly 10 digits. Do not enter +91, spaces or symbols.</span></Field><Field label="Temporary Password"><input name="password" type="password" minLength="8" maxLength="128" autoComplete="new-password" placeholder="Leave blank to auto-generate"/><span className="field-hint">Leave blank to generate a temporary password, or enter 8-128 characters.</span></Field><Field label="Role *"><select name="role" required defaultValue="" onChange={(event) => setAccountRole(event.currentTarget.value)}><option value="">Please select a Role</option>{roles.filter((r) => r !== 'Patient').map((r) => <option key={r} value={r}>{rolePortalByRole[r]?.label || r}</option>)}<option value="Patient">Patient</option></select></Field><Field label={accountRole === 'Patient' ? 'Department (not required for patients)' : 'Department * (staff only)'}><select name="department" required={accountRole !== 'Patient'} disabled={accountRole === 'Patient'} defaultValue=""><option value="">Please select a Department</option>{['Front desk', 'General Medicine', 'Radiology', 'Pathology', 'Laboratory', 'Dispensary', 'Central Store', 'Finance', 'Administration', ...db.departments.map((d) => d.name)].filter((v, i, a) => a.indexOf(v) === i).map((d) => <option key={d}>{d}</option>)}</select></Field><Field label="Link Patient ID (Patient role only)"><select name="patientId" required={accountRole === 'Patient'} disabled={accountRole !== 'Patient'} defaultValue=""><option value="">Select a patient record</option>{db.patients.map((p) => <option value={p.id} key={p.id}>{p.id} · {p.name}</option>)}</select></Field><Field label="Link existing staff profile (optional)"><select name="staffId" disabled={accountRole === 'Patient'} defaultValue=""><option value="">Create a new linked profile</option>{db.staff.map((s) => <option value={s.id} key={s.id}>{s.name} · {s.id}</option>)}</select></Field><Field label="Link Doctor profile (required for Doctor role)"><select name="doctorId" required={accountRole === 'Doctor'} disabled={accountRole !== 'Doctor'} defaultValue=""><option value="">Select a Doctor profile</option>{db.doctors.map((doctor) => <option value={doctor.id} key={doctor.id}>{doctor.name} · {doctor.id} · {doctor.department}</option>)}</select></Field><Field label="Account active"><label className="toggle-field"><input type="checkbox" name="status" defaultChecked/><span>Active account (untick to block login)</span></label></Field></div></>}
       {modal.type === 'department' && <div className="form-grid"><Field label="Department name *"><input name="name" required placeholder="e.g. Dermatology"/></Field><Field label="Department head"><input name="head" placeholder="Doctor / department lead"/></Field><Field label="Location / floor"><input name="floor" placeholder="e.g. OPD · Level 2"/></Field></div>}
-      {modal.type === 'schedule' && <div className="form-grid two-col"><Field label="Assign schedule to *"><select name="profileRef" required defaultValue=""><option value="">Select an active staff / doctor login</option><optgroup label="Doctors">{db.doctors.filter((doctor) => users.some((user) => String(user.doctorId || '') === String(doctor.id) && user.status === 'Active')).map((doctor) => <option key={doctor.id} value={`doctor:${doctor.id}`}>{doctor.name} · {doctor.department}</option>)}</optgroup><optgroup label="Staff">{db.staff.filter((staff) => users.some((user) => String(user.staffId || '') === String(staff.id) && user.status === 'Active')).map((staff) => <option key={staff.id} value={`staff:${staff.id}`}>{staff.name} · {rolePortalByRole[staff.role]?.label || staff.role}</option>)}</optgroup></select></Field><Field label="Weekday *"><select name="day" defaultValue="Monday">{['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'].map((d) => <option key={d}>{d}</option>)}</select></Field><Field label="Shift hours *"><input name="time" required placeholder="09:00 – 17:00"/></Field><Field label="Location / room"><input name="location" placeholder="Clinic or department location"/></Field><div className="span-two role-note"><ShieldCheck size={15}/><span>Only active accounts linked to a staff or doctor profile are listed. The assigned user will see this shift on their dashboard; other users cannot view it.</span></div></div>}
+      {modal.type === 'schedule' && (() => {
+        const selectedProfileRef = scheduleProfileRef(item, users, db);
+        const doctors = db.doctors.filter((doctor) => users.some((user) => String(user.doctorId || '') === String(doctor.id) && user.status === 'Active') || selectedProfileRef === `doctor:${doctor.id}`);
+        const staffRows = db.staff.filter((staff) => users.some((user) => String(user.staffId || '') === String(staff.id) && user.status === 'Active') || selectedProfileRef === `staff:${staff.id}`);
+        return <div className="form-grid two-col">
+          <Field label="Assign schedule to *"><select name="profileRef" required defaultValue={selectedProfileRef}><option value="">Select an active staff / doctor login</option><optgroup label="Doctors">{doctors.map((doctor) => { const account = users.find((user) => String(user.doctorId || '') === String(doctor.id)); return <option key={doctor.id} value={`doctor:${doctor.id}`}>{doctor.name} · {doctor.department}{account?.status === 'Inactive' ? ' · Inactive login' : ''}</option>; })}</optgroup><optgroup label="Staff">{staffRows.map((staff) => { const account = users.find((user) => String(user.staffId || '') === String(staff.id)); return <option key={staff.id} value={`staff:${staff.id}`}>{staff.name} · {rolePortalByRole[staff.role]?.label || staff.role}{account?.status === 'Inactive' ? ' · Inactive login' : ''}</option>; })}</optgroup></select></Field>
+          <Field label="Weekday *"><select name="day" required defaultValue={item?.day || 'Monday'}>{['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'].map((d) => <option key={d}>{d}</option>)}</select></Field>
+          <Field label="Shift hours *"><input name="time" required defaultValue={item?.time || ''} placeholder="09:00 – 17:00"/></Field>
+          <Field label="Location / room"><input name="location" defaultValue={item?.location || ''} placeholder="Clinic or department location"/></Field>
+          <Field label="Status"><select name="status" defaultValue={item?.status || 'Scheduled'}><option>Scheduled</option><option>On Duty</option><option>On Leave</option><option>Cancelled</option></select></Field>
+          <div className="span-two role-note"><ShieldCheck size={15}/><span>Only Admin can add, edit or delete schedule entries. The assigned user sees the saved shift on their own dashboard; other users cannot view it.</span></div>
+        </div>;
+      })()}
       {modal.type === 'settings' && <><div className="settings-callout"><div className="settings-callout-icon"><CreditCard size={18}/></div><div><strong>Global billing defaults</strong><p>Applied at the time a patient is discharged and a new bill is generated. Existing invoices do not change.</p></div></div><div className="form-grid two-col"><Field label="Facility name *"><input name="hospitalName" required defaultValue={db.config.hospitalName}/></Field><Field label="Tax rate (%) *"><input name="taxPercent" type="number" min="0" max="100" step="0.1" required defaultValue={db.config.taxPercent}/></Field><Field label="Global discount (%) *"><input name="discountPercent" type="number" min="0" max="100" step="0.1" required defaultValue={db.config.discountPercent}/></Field></div></>}
       {modal.type === 'labBooking' && <div className="form-grid two-col"><Field label="Patient ID *"><select name="patientId" required defaultValue=""><option value="">Select patient</option>{db.patients.map((p) => <option key={p.id} value={p.id}>{p.id} · {p.name}</option>)}</select></Field><Field label="Test Code / Test Name *"><select name="testId" required defaultValue=""><option value="">Select investigation</option>{db.tests.map((t) => <option key={t.id} value={t.id}>{t.code || t.id} · {t.name}</option>)}</select></Field><Field label="Booking Date *"><input name="bookingDate" type="date" required defaultValue={todayISO()}/></Field><Field label="Doctor Ref"><select name="doctorId" defaultValue=""><option value="">No referring doctor selected</option>{db.doctors.map((d) => <option key={d.id} value={d.id}>{d.id} · {d.name}</option>)}</select></Field></div>}
       {modal.type === 'payment' && <><div className="settings-callout"><div className="settings-callout-icon"><CreditCard size={18}/></div><div><strong>Invoice {item?.id}</strong><p>Balance due: {currency(Math.max(0, Number(item?.total || 0) - Number(item?.amountPaid || 0)))} · Patient {item?.patientId}</p></div></div><div className="form-grid two-col"><Field label="Amount to pay (₹) *"><input name="amount" type="number" min="0.01" max={Math.max(0, Number(item?.total || 0) - Number(item?.amountPaid || 0))} step="0.01" required defaultValue={Math.max(0, Number(item?.total || 0) - Number(item?.amountPaid || 0)).toFixed(2)}/></Field><Field label="Payment mode *"><select name="paymentMode" defaultValue="UPI"><option>UPI</option><option>Card</option><option>Net Banking</option></select></Field></div><p className="form-footnote"><ShieldCheck size={14}/> This creates a simulated internal authorization token and receipt. It does not debit a real account.</p></>}
       {modal.type === 'centralStock' && <><div className="settings-callout"><div className="settings-callout-icon"><PackagePlus size={18}/></div><div><strong>Central store stock receipt</strong><p>Receiving stock updates central inventory only. Dispensing stock is updated after a refill request is issued.</p></div></div><div className="form-grid two-col"><Field label="Medicine SKU *"><select name="medicineId" required defaultValue={db.storeInventory[0]?.id}>{db.storeInventory.map((m) => <option key={m.id} value={m.id}>{m.name} · {m.stock} units on hand</option>)}</select></Field><Field label="Quantity received *"><input name="quantity" type="number" min="1" step="1" required defaultValue="100"/></Field><Field label="Reference unit cost (₹)"><input name="unitCost" type="number" min="0" step="0.01" placeholder="Leave blank to keep current cost"/></Field></div></>}
-      <div className="modal-actions"><button type="button" className="button button-outline" onClick={onClose}>Cancel</button><button type="submit" className="button button-primary"><Check size={16}/>{modal.type === 'patient' ? 'Register patient' : modal.type === 'clinical' ? 'Save clinical note' : modal.type === 'labResult' ? 'Submit report' : modal.type === 'medicine' ? 'Save medicine' : modal.type === 'staff' ? 'Create staff profile' : modal.type === 'account' ? 'Create secure login' : modal.type === 'department' ? 'Add department' : modal.type === 'schedule' ? 'Save schedule' : modal.type === 'centralStock' ? 'Record stock receipt' : modal.type === 'payment' ? 'Confirm payment' : modal.type === 'labBooking' ? 'Book investigation' : 'Save configuration'}</button></div>
+      <div className="modal-actions"><button type="button" className="button button-outline" onClick={onClose}>Cancel</button><button type="submit" className="button button-primary"><Check size={16}/>{modal.type === 'patient' ? 'Register patient' : modal.type === 'clinical' ? 'Save clinical note' : modal.type === 'labResult' ? 'Submit report' : modal.type === 'medicine' ? 'Save medicine' : modal.type === 'staff' ? 'Create staff profile' : modal.type === 'account' ? 'Create secure login' : modal.type === 'department' ? 'Add department' : modal.type === 'schedule' ? (modal.item ? 'Update schedule' : 'Save schedule') : modal.type === 'centralStock' ? 'Record stock receipt' : modal.type === 'payment' ? 'Confirm payment' : modal.type === 'labBooking' ? 'Book investigation' : 'Save configuration'}</button></div>
     </form>
   </Modal>;
 }

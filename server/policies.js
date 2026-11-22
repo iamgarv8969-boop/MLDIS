@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { ROLES } from './security.js';
-import { canAccessPatientRegistry } from '../shared/permissions.js';
+import { canAccessPatientRegistry, SCHEDULE_ADMIN_ROLES } from '../shared/permissions.js';
 import { isValidFullName, isValidContactNumber } from '../shared/account-validation.js';
 import { filterSchedulesForUser, isScheduleAssignedToUser } from '../shared/schedule-access.js';
 export { filterSchedulesForUser, isScheduleAssignedToUser } from '../shared/schedule-access.js';
@@ -39,16 +39,16 @@ export const CREATE_ROLES = {
   patients: ['Admin', 'Registration'], inventory: ['Admin', 'Dispensary Staff'],
   storeInventory: ['Admin'], labOrders: ['Admin', 'Registration', 'Doctor', 'Lab Technician'],
   prescriptions: ['Admin', 'Doctor'], bills: ['Admin', 'Billing Clerk'],
-  requisitions: ['Admin', 'Dispensary Staff'], schedules: ['Admin'], activity: [],
+  requisitions: ['Admin', 'Dispensary Staff'], schedules: SCHEDULE_ADMIN_ROLES, activity: [],
 };
 export const UPDATE_ROLES = {
   departments: ['Admin'], doctors: ['Admin'], staff: ['Admin'], tests: ['Admin'],
   patients: ['Admin', 'Doctor', 'Billing Clerk'], inventory: ['Admin', 'Dispensary Staff', 'Store Manager'],
   storeInventory: ['Admin', 'Store Manager'], labOrders: ['Admin', 'Lab Technician'],
   prescriptions: ['Admin', 'Dispensary Staff'], bills: ['Admin', 'Billing Clerk'],
-  requisitions: ['Admin', 'Dispensary Staff', 'Store Manager'], schedules: ['Admin'], activity: [],
+  requisitions: ['Admin', 'Dispensary Staff', 'Store Manager'], schedules: SCHEDULE_ADMIN_ROLES, activity: [],
 };
-export const DELETE_ROLES = { paymentReceipts: [], departments: ['Admin'], doctors: ['Admin'], staff: ['Admin'], tests: ['Admin'], schedules: ['Admin'] };
+export const DELETE_ROLES = { paymentReceipts: [], departments: ['Admin'], doctors: ['Admin'], staff: ['Admin'], tests: ['Admin'], schedules: SCHEDULE_ADMIN_ROLES };
 
 const roleFieldAccess = {
   Registration: { patients: [], labOrders: [], activity: ['*'] },
