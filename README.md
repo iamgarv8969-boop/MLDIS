@@ -376,3 +376,29 @@ Open `https://YOUR-RAILWAY-DOMAIN/api/health`. A successful response should have
 - Railway billing/usage charges may apply; review the current Railway pricing before deploying.
 - Keep production and development databases separate. Back up the database before schema or app changes.
 - This is an educational demo, not a certified clinical application. Do not enter real patient data. Complete security, privacy, backup/restore, integration and load testing before any real clinical use.
+
+
+## Dashboards mapped to the structured chart
+
+The role dashboards use the six processes from the supplied `0.0 MediLab & Drug Store System` chart: User Management, Patient Management, Lab Booking, Report Generation, Order Medicine, and Billing & Payment. Each role sees the process cards relevant to its workspace. See [`docs/STRUCTURED-CHART-DASHBOARDS.md`](docs/STRUCTURED-CHART-DASHBOARDS.md) for process-to-role traceability.
+
+## Patient Registry visibility
+
+The Patient Registry page and navigation item are restricted to the **Admin** and **Registration** roles. Other roles are redirected to their dashboard if a registry navigation attempt is made, and the API collection endpoint `GET /api/v1/patients` returns `403 PATIENT_REGISTRY_FORBIDDEN` for other roles. Role-scoped clinical, laboratory, pharmacy, billing, and patient-portal workflows retain only the patient information needed for their linked tasks; this does not expose the Patient Registry.
+
+
+### Billing access by role
+
+Billing & Invoices is available only to Admin, Billing Clerk, and Patient accounts. Dispensary Staff can manage prescriptions, dispensary stock, and replenishment requests, but cannot view invoices or payment receipts, open the billing workspace, create invoices, or record bill payments. The API enforces the same restrictions as the dashboard.
+
+## Secure login account form validation
+
+The Create Secure Login Account form validates required fields in the browser and repeats validation in the Express API. Contact numbers must contain exactly 10 digits; country prefixes such as `+91`, spaces, hyphens and letters are rejected. See [`docs/ACCOUNT-VALIDATION.md`](docs/ACCOUNT-VALIDATION.md) for the full valid/invalid field rules and tests.
+
+Run the focused shared validation tests with `node --test test/account-validation.test.js` or install project dependencies and run the full suite with `npm test`.
+
+Schedule access is Admin-only for the full roster. Non-admin users see only their own assigned shifts on their dashboard; see `docs/SCHEDULE-ACCESS.md`.
+
+## Header search
+
+The top-bar search searches across records available to the signed-in role and displays a selectable results list. See `docs/HEADER-SEARCH.md` for searchable record types and keyboard controls. Search uses only role-scoped application state and does not grant additional permissions.

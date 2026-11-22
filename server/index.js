@@ -13,12 +13,13 @@ import {
   initializeDatabase, loadState, saveState, hasSavedState, clearState, closeDatabase,
   getPool, getStateVersion, writeAuditLog,
 } from './database.js';
+import { canAcceptBillPayments } from '../shared/permissions.js';
 import {
   authenticateCredentials, authenticateRequest, ensureBootstrapAdmin, logSecurityEvent,
   publicUser, requireRoles, revokeSession, ROLES,
 } from './security.js';
 import {
-  blankState, canCreate, canDelete, canRead, canUpdate, filterStateForRole, resolveDoctorId, assertPatientBillOwnership,
+  blankState, canCreate, canDelete, canRead, canUpdate, canAccessPatientRegistry, filterStateForRole, resolveDoctorId, isScheduleAssignedToUser, assertPatientBillOwnership,
   mergeStateForRole, assertAllowedFieldChanges, RESOURCE_SCHEMAS,
   USER_CREATE_SCHEMA, USER_UPDATE_SCHEMA, PASSWORD_SCHEMA, LOGIN_SCHEMA,
 } from './policies.js';
@@ -117,6 +118,7 @@ function findRecord(state, resource, id) {
   return rows.find((row) => String(row.id) === String(id));
 }
 function userRecordAllowed(state, user, resource, item) {
+  if (resource === 'schedules') return isScheduleAssignedToUser(state, user, item);
   if (user?.role === 'Doctor' && ['patients', 'labOrders', 'prescriptions'].includes(resource)) {
     const doctorId = resolveDoctorId(state, user);
     if (!doctorId || String(item?.doctorId || '') !== String(doctorId)) return false;
@@ -158,6 +160,11 @@ function validateReferences(resource, item, state) {
     if (item.doctorId) ensureReference(doctorIds.has(String(item.doctorId)), 'Selected doctor does not exist.');
   }
   if (resource === 'requisitions') ensureReference(medicineIds.has(String(item.medicineId)), 'Medicine does not exist.');
+  if (resource === 'schedules') {
+    if (item.staffId) ensureReference(state.staff.some((staff) => String(staff.id) === String(item.staffId)), 'Assigned staff profile does not exist.');
+    if (item.doctorId) ensureReference(doctorIds.has(String(item.doctorId)), 'Assigned doctor profile does not exist.');
+    if (item.staffId && item.doctorId) throw Object.assign(new Error('A schedule can be linked to either a staff profile or a doctor profile, not both.'), { statusCode: 422, code: 'SCHEDULE_OWNER_INVALID' });
+  }
   if (resource === 'bills') {
     ensureReference(patientIds.has(String(item.patientId)), 'Patient does not exist.');
     if (item.duplicateOf) ensureReference(billIds.has(String(item.duplicateOf)), 'Original bill does not exist.');
@@ -187,7 +194,7 @@ function makeResourceItem(resource, input, state, role) {
     prescriptions: { id, patientId: input.patientId, doctorId: input.doctorId ?? '', medicineId: input.medicineId, medicineName: state.inventory.find((m) => m.id === input.medicineId)?.name || state.storeInventory.find((m) => m.id === input.medicineId)?.name || '', quantity: input.quantity, batchNo: input.batchNo ?? '', directions: input.directions, status: 'Pending', created: input.created || now },
     requisitions: { id, medicineId: input.medicineId, medicineName: state.inventory.find((m) => m.id === input.medicineId)?.name || state.storeInventory.find((m) => m.id === input.medicineId)?.name || '', quantity: input.quantity, status: 'Requested', requested: input.requested || now, requestedBy: input.requestedBy || role },
     bills: { id, patientId: input.patientId, visitType: input.visitType || 'OPD', date: input.date || now, items: input.items || [], subtotal: 0, discount: 0, tax: 0, total: 0, payment: 'Pending', serviceType: input.serviceType || 'Lab / Pharmacy', amountPaid: 0, paymentMode: null, authToken: null, receiptId: null, paymentDate: null, transactionType: null, duplicateOf: input.duplicateOf || null },
-    schedules: { id, name: input.name, role: input.role, department: input.department ?? '', day: input.day ?? '', time: input.time ?? '', location: input.location ?? '', status: input.status ?? 'Scheduled' },
+    schedules: { id, name: input.name, role: input.role, department: input.department ?? '', day: input.day ?? '', time: input.time ?? '', location: input.location ?? '', status: input.status ?? 'Scheduled', userId: input.userId ?? '', staffId: input.staffId ?? '', doctorId: input.doctorId ?? '' },
     activity: { id, title: input.title, detail: input.detail ?? '', time: input.time ?? '', kind: input.kind ?? '' },
   };
   const item = defaults[resource];
@@ -352,13 +359,37 @@ app.post('/api/v1/users', requireRoles('Admin'), async (req, res) => {
     const currentVersion = Number(vRows[0]?.meta_value || 0);
     if (expectedVersion !== currentVersion) throw Object.assign(new Error('Data changed since it was loaded. Refresh and retry.'), { statusCode: 409, currentVersion });
 
+    // Give administrators a clear duplicate-email error before changing linked staff rows.
+    // The database unique index remains the final protection against concurrent requests.
+    const [duplicateAccounts] = await conn.execute('SELECT id FROM user_accounts WHERE email = ? LIMIT 1', [body.email]);
+    if (duplicateAccounts.length) throw Object.assign(new Error('Email already in use. Please use a different email'), { statusCode: 409, code: 'DUPLICATE_ACCOUNT' });
+
+    if (body.role !== 'Patient') {
+      const builtInDepartments = ['Front desk', 'General Medicine', 'Radiology', 'Pathology', 'Laboratory', 'Dispensary', 'Central Store', 'Finance', 'Administration'];
+      const [departmentRows] = await conn.query('SELECT name FROM departments');
+      const allowedDepartments = new Set([...builtInDepartments, ...departmentRows.map((row) => row.name)]);
+      if (!allowedDepartments.has(body.department)) {
+        throw Object.assign(new Error('Please select a valid Department'), { statusCode: 422, code: 'INVALID_DEPARTMENT' });
+      }
+    }
+
     let staffId = body.staffId || null;
     let patientId = body.role === 'Patient' ? body.patientId : null;
     let doctorId = body.role === 'Doctor' ? body.doctorId : null;
     let staffProfile = null;
+    if (staffId) {
+      const [linkedRows] = await conn.execute('SELECT id FROM user_accounts WHERE staff_id = ? LIMIT 1', [staffId]);
+      if (linkedRows.length) throw Object.assign(new Error('This staff profile already has a login account.'), { statusCode: 409, code: 'STAFF_ACCOUNT_EXISTS' });
+    }
+    if (patientId) {
+      const [linkedRows] = await conn.execute('SELECT id FROM user_accounts WHERE patient_id = ? LIMIT 1', [patientId]);
+      if (linkedRows.length) throw Object.assign(new Error('This patient already has a login account.'), { statusCode: 409, code: 'PATIENT_ACCOUNT_EXISTS' });
+    }
     if (doctorId) {
       const [doctorRows] = await conn.execute('SELECT id FROM doctors WHERE id = ? LIMIT 1', [doctorId]);
       ensureReference(doctorRows.length > 0, 'The linked doctor profile does not exist.');
+      const [linkedRows] = await conn.execute('SELECT id FROM user_accounts WHERE doctor_id = ? LIMIT 1', [doctorId]);
+      if (linkedRows.length) throw Object.assign(new Error('This doctor profile already has a login account.'), { statusCode: 409, code: 'DOCTOR_ACCOUNT_EXISTS' });
     }
     const temporaryPassword = body.password ? null : `Mdl-${crypto.randomBytes(9).toString('base64url')}!`;
     const initialPassword = body.password || temporaryPassword;
@@ -484,7 +515,7 @@ app.post('/api/v1/users/:id/reset-password', requireRoles('Admin'), async (req, 
     if (expectedVersion !== currentVersion) throw Object.assign(new Error('Data changed since it was loaded. Refresh and retry.'), { statusCode: 409, currentVersion });
     const [users] = await conn.execute('SELECT id, email FROM user_accounts WHERE id = ? FOR UPDATE', [req.params.id]);
     if (!users[0]) throw Object.assign(new Error('Account not found.'), { statusCode: 404, code: 'RECORD_NOT_FOUND' });
-    await conn.execute('UPDATE user_accounts SET password_hash = ?, force_password_change = 0 WHERE id = ?', [passwordHash, req.params.id]);
+    await conn.execute('UPDATE user_accounts SET password_hash = ?, force_password_change = 1 WHERE id = ?', [passwordHash, req.params.id]);
     await conn.execute('UPDATE auth_sessions SET revoked_at = NOW() WHERE user_id = ? AND revoked_at IS NULL', [req.params.id]);
     await conn.execute('INSERT INTO audit_logs (user_id, action, resource, resource_id, changes_json, ip_address, user_agent) VALUES (?, ?, ?, ?, ?, ?, ?)',
       [req.user.id, 'RESET_PASSWORD', 'users', req.params.id, JSON.stringify({ email: users[0].email }), String(req.ip || '').slice(0, 64), String(req.get('user-agent') || '').slice(0, 500)]);
@@ -553,7 +584,7 @@ app.patch('/api/v1/config', requireRoles('Admin'), async (req, res) => {
 // it does not contact a bank, UPI provider, card network, or payment gateway.
 app.post('/api/v1/bills/:id/payments', async (req, res) => {
   try {
-    if (!['Admin', 'Billing Clerk', 'Dispensary Staff', 'Patient'].includes(req.user.role)) {
+    if (!canAcceptBillPayments(req.user.role)) {
       return res.status(403).json({ error: 'Your role cannot accept bill payments.', code: 'FORBIDDEN' });
     }
     const body = z.object({ amount: z.number().finite().positive().max(1_000_000_000), paymentMode: z.enum(['UPI', 'Card', 'Net Banking']) }).strict().parse(req.body || {});
@@ -592,12 +623,18 @@ app.get('/api/v1/:resource', async (req, res) => {
     const resource = req.params.resource;
     if (!resourceConfig[resource]) return res.status(404).json({ error: 'Unknown resource.', code: 'RESOURCE_NOT_FOUND' });
     if (!canRead(req.user.role, resource)) return res.status(403).json({ error: 'Your account is not permitted to read this resource.', code: 'FORBIDDEN' });
+    if (resource === 'patients' && !canAccessPatientRegistry(req.user.role)) {
+      return res.status(403).json({ error: 'The Patient Registry is available only to Admin and Registration Staff.', code: 'PATIENT_REGISTRY_FORBIDDEN' });
+    }
     const version = await getStateVersion();
     const state = await loadState() || blankState();
     const q = String(req.query.q || '').trim().slice(0, 160).toLowerCase();
     const page = Math.max(1, Number.parseInt(req.query.page || '1', 10) || 1);
     const limit = Math.min(100, Math.max(1, Number.parseInt(req.query.limit || '50', 10) || 50));
     let sourceItems = state[resourceConfig[resource].stateKey] || [];
+    if (resource === 'schedules' && req.user.role !== 'Admin') {
+      sourceItems = sourceItems.filter((item) => isScheduleAssignedToUser(state, req.user, item));
+    }
     if (req.user.role === 'Patient') {
       if (!req.user.patientId) throw Object.assign(new Error('This patient login is not linked to a patient record.'), { statusCode: 403, code: 'PATIENT_LINK_REQUIRED' });
       if (resource !== 'tests') sourceItems = sourceItems.filter((item) => resource === 'patients' ? String(item.id) === String(req.user.patientId) : String(item.patientId) === String(req.user.patientId));
@@ -702,7 +739,7 @@ app.patch('/api/v1/:resource/:id', async (req, res) => {
       local.stock = Number(local.stock) + Number(item.quantity);
     }
     Object.assign(item, input);
-    if (resource === 'patients' && input.status === 'Discharged' && ['Admin', 'Billing Clerk', 'Dispensary Staff'].includes(req.user.role) && previousStatus !== 'Discharged') {
+    if (resource === 'patients' && input.status === 'Discharged' && ['Admin', 'Billing Clerk'].includes(req.user.role) && previousStatus !== 'Discharged') {
       const existingBill = state.bills.find((bill) => String(bill.patientId) === String(item.id) && bill.date === today());
       if (!existingBill) {
         const patient = item;

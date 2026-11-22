@@ -189,7 +189,13 @@ CREATE TABLE IF NOT EXISTS schedules (
   day VARCHAR(40) NULL,
   time VARCHAR(80) NULL,
   location VARCHAR(160) NULL,
-  status VARCHAR(60) NULL
+  status VARCHAR(60) NULL,
+  user_id VARCHAR(80) NULL,
+  staff_id VARCHAR(40) NULL,
+  doctor_id VARCHAR(40) NULL,
+  INDEX idx_schedules_user (user_id),
+  INDEX idx_schedules_staff (staff_id),
+  INDEX idx_schedules_doctor (doctor_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS system_config (

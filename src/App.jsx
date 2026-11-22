@@ -9,15 +9,19 @@ import {
   UserPlus, Users, Wallet, X, Zap
 } from 'lucide-react';
 import { initialData, roles } from './data.js';
+import { PATIENT_REGISTRY_ROLES, canAccessPatientRegistry, BILLING_PAGE_ROLES, canAccessBillingPage, canAccessScheduleRoster } from '../shared/permissions.js';
+import { isValidFullName, isValidContactNumber } from '../shared/account-validation.js';
+import { getRecentPatientsForDashboard } from '../shared/dashboard-utils.js';
+import { getGlobalSearchResults } from '../shared/global-search.js';
 
 const navItems = [
   { id: 'dashboard', label: 'Overview', icon: LayoutDashboard, groups: roles },
-  { id: 'patients', label: 'Patient registry', icon: Users, groups: ['Admin', 'Registration', 'Doctor', 'Billing Clerk', 'Dispensary Staff', 'Patient'] },
+  { id: 'patients', label: 'Patient registry', icon: Users, groups: PATIENT_REGISTRY_ROLES },
   { id: 'laboratory', label: 'Laboratory & reports', icon: FlaskConical, groups: ['Admin', 'Doctor', 'Lab Technician', 'Patient'] },
   { id: 'dispensary', label: 'Dispensary', icon: Pill, groups: ['Admin', 'Dispensary Staff', 'Store Manager'] },
   { id: 'store', label: 'Central store', icon: Package, groups: ['Admin', 'Store Manager', 'Dispensary Staff'] },
-  { id: 'billing', label: 'Billing & invoices', icon: CreditCard, groups: ['Admin', 'Billing Clerk', 'Dispensary Staff', 'Patient'] },
-  { id: 'schedules', label: 'Schedules', icon: CalendarDays, groups: roles.filter((role) => role !== 'Patient') },
+  { id: 'billing', label: 'Billing & invoices', icon: CreditCard, groups: BILLING_PAGE_ROLES },
+  { id: 'schedules', label: 'Schedules', icon: CalendarDays, groups: ['Admin'] },
   { id: 'administration', label: 'Administration', icon: Settings2, groups: ['Admin'] },
 ];
 const pageMeta = {
@@ -27,7 +31,7 @@ const pageMeta = {
   dispensary: ['Dispensary', 'Prescription-linked medicine issue and point-of-care stock monitoring.'],
   store: ['Central store', 'Central stock, replenishment requests and dispensary refills.'],
   billing: ['Billing & invoices', 'OPD, IPD and Emergency invoices with transparent totals.'],
-  schedules: ['Schedules', 'Shared view of doctor and staff availability across departments.'],
+  schedules: ['Schedules', 'Organisation-wide staff and doctor rota. Visible to Admin only.'],
   administration: ['Administration', 'Access roles, departments, billing rules and operational defaults.'],
 };
 const rolePortals = [
@@ -114,6 +118,10 @@ function App() {
   const [activePage, setActivePage] = useState('dashboard');
   const [role, setRole] = useState('Admin');
   const [search, setSearch] = useState('');
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [activeSearchIndex, setActiveSearchIndex] = useState(0);
+  const searchWrapRef = useRef(null);
+  const searchInputRef = useRef(null);
   const [modal, setModal] = useState(null);
   const [toast, setToast] = useState(null);
   // Expanded by default on desktop; off-canvas by default on small screens.
@@ -124,6 +132,8 @@ function App() {
   const [labFilter, setLabFilter] = useState('All');
   const [patientFilter, setPatientFilter] = useState('All');
   const [billFilter, setBillFilter] = useState('All');
+  const [dispensaryInitialTab, setDispensaryInitialTab] = useState('Prescriptions');
+  const [storeInitialTab, setStoreInitialTab] = useState('Requests');
   const [savedAt, setSavedAt] = useState('');
   const [storageMode, setStorageMode] = useState('connecting');
   const [authToken, setAuthToken] = useState('');
@@ -200,6 +210,13 @@ function App() {
     if (!currentUser) return;
     setRole(currentUser.role);
   }, [currentUser]);
+
+  useEffect(() => {
+    if ((activePage === 'patients' && !canAccessPatientRegistry(role)) ||
+        (activePage === 'billing' && !canAccessBillingPage(role))) {
+      setActivePage('dashboard');
+    }
+  }, [activePage, role]);
 
   useEffect(() => {
     if (!authToken || currentUser?.role !== 'Admin' || activePage !== 'administration') return undefined;
@@ -312,6 +329,48 @@ function App() {
     return () => clearTimeout(timer);
   }, [toast]);
 
+  useEffect(() => {
+    if (!searchOpen) return undefined;
+    const closeOnOutsideClick = (event) => {
+      if (!searchWrapRef.current?.contains(event.target)) setSearchOpen(false);
+    };
+    const closeOnEscape = (event) => {
+      if (event.key === 'Escape') setSearchOpen(false);
+    };
+    document.addEventListener('mousedown', closeOnOutsideClick);
+    document.addEventListener('keydown', closeOnEscape);
+    return () => {
+      document.removeEventListener('mousedown', closeOnOutsideClick);
+      document.removeEventListener('keydown', closeOnEscape);
+    };
+  }, [searchOpen]);
+
+  useEffect(() => {
+    const focusSearch = (event) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        searchInputRef.current?.focus();
+        setSearchOpen(true);
+      }
+    };
+    window.addEventListener('keydown', focusSearch);
+    return () => window.removeEventListener('keydown', focusSearch);
+  }, []);
+
+  // Keep search result computation above all conditional returns so React hook order is stable.
+  const q = search.trim().toLowerCase();
+  const searchResults = useMemo(() => getGlobalSearchResults(db, role, search, 10), [db, role, search]);
+  const searchPlaceholder = ({
+    Admin: 'Search patients, tests, medicines, bills…',
+    Registration: 'Search patients, Patient IDs and tests…',
+    Doctor: 'Search assigned investigations and reports…',
+    'Lab Technician': 'Search investigations, tests and reports…',
+    'Dispensary Staff': 'Search medicines, prescriptions, stock…',
+    'Store Manager': 'Search stock, medicine requests…',
+    'Billing Clerk': 'Search invoices, receipts and Patient IDs…',
+    Patient: 'Search my tests, reports and bills…',
+  })[role] || 'Search MLDIS records…';
+
   const mutate = (updater) => setDb((prev) => {
     if (!prev) return prev;
     const next = JSON.parse(JSON.stringify(prev));
@@ -335,6 +394,24 @@ function App() {
   }, [db]);
 
   const setPage = (page) => {
+    if (page === 'patients' && !canAccessPatientRegistry(role)) {
+      setActivePage('dashboard');
+      setSearch('');
+      notify('Patient Registry is available only to Admin and Registration Staff.', 'warning');
+      return;
+    }
+    if (page === 'billing' && !canAccessBillingPage(role)) {
+      setActivePage('dashboard');
+      setSearch('');
+      notify('Billing & Invoices is available only to Admin, Billing Clerk and Patient.', 'warning');
+      return;
+    }
+    if (page === 'schedules' && !canAccessScheduleRoster(role)) {
+      setActivePage('dashboard');
+      setSearch('');
+      notify('The full staff schedule is available only to Admin. Your assigned schedule is shown on your dashboard.', 'warning');
+      return;
+    }
     setActivePage(page);
     setSearch('');
     if (typeof window !== 'undefined' && window.matchMedia('(max-width: 700px)').matches) {
@@ -510,6 +587,24 @@ function App() {
     notify(`${bill.id} marked as paid.`);
   };
 
+  const printLabReport = (order) => {
+    if (!order || !['Reported', 'Verified'].includes(order.status) || !(order.parameterValues || order.result)) {
+      notify('Only a saved diagnostic report can be printed.', 'warning');
+      return;
+    }
+    const patient = resolvePatient(order.patientId);
+    const test = resolveTest(order.testId);
+    const doctor = db.doctors.find((row) => row.id === order.doctorId);
+    const technician = db.staff.find((row) => row.id === order.technicianId);
+    const reportHtml = `<html><head><title>${escapeHtml(order.reportId || order.id)} - Diagnostic Report</title><style>body{font:14px Arial,sans-serif;color:#1f2937;padding:36px;max-width:820px;margin:auto}h1{margin:0;color:#155e75}h2{margin:24px 0 8px;color:#1d3b52}.muted{color:#64748b}.meta{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:22px 0}.meta div{border:1px solid #dbe3ed;border-radius:7px;padding:10px}.label{display:block;color:#64748b;font-size:11px;margin-bottom:4px}.result{white-space:pre-wrap;border:1px solid #dbe3ed;border-radius:8px;padding:18px;min-height:100px;line-height:1.7}.line{border-top:2px solid #0e9a9a;margin:18px 0}.footer{margin-top:35px;padding-top:12px;border-top:1px solid #dbe3ed;color:#64748b;font-size:11px}@media print{body{padding:0}}</style></head><body><h1>${escapeHtml(db.config.hospitalName || 'MediLab Clinical Centre')}</h1><p class="muted">MediLab & Drug Store Information System</p><div class="line"></div><h2>Diagnostic Laboratory Report</h2><div class="meta"><div><span class="label">Report ID</span><strong>${escapeHtml(order.reportId || order.id)}</strong></div><div><span class="label">Generated date</span><strong>${escapeHtml(humanDate(order.generatedDate || order.ordered))}</strong></div><div><span class="label">Patient</span><strong>${escapeHtml(patient?.name || order.patientId)}</strong></div><div><span class="label">Patient ID</span><strong>${escapeHtml(order.patientId)}</strong></div><div><span class="label">Test</span><strong>${escapeHtml(test?.name || order.testId)}</strong></div><div><span class="label">Test code</span><strong>${escapeHtml(test?.code || order.testId)}</strong></div><div><span class="label">Reporting doctor</span><strong>${escapeHtml(doctor?.name || 'Not recorded')}</strong></div><div><span class="label">Technician</span><strong>${escapeHtml(technician?.name || order.technicianId || 'Not recorded')}</strong></div></div><h2>Parameter values / test results</h2><div class="result">${escapeHtml(order.parameterValues || order.result || 'No result recorded')}</div><h2>Reference range</h2><p>${escapeHtml(order.referenceRange || 'Not recorded')}</p><h2>Technician notes</h2><p>${escapeHtml(order.notes || 'No additional notes')}</p><p><strong>Report status:</strong> ${escapeHtml(order.status)}</p><div class="footer">Demonstration report generated by MLDIS. This printout is not a substitute for clinical interpretation and verification by an authorized professional.</div><script>window.onload=()=>window.print()</script></body></html>`;
+    const win = window.open('', '_blank');
+    if (!win) { notify('Your browser blocked the print window. Allow pop-ups to print reports.', 'warning'); return; }
+    win.opener = null;
+    win.document.write(reportHtml);
+    win.document.close();
+    notify(`Diagnostic report ${order.reportId || order.id} opened for printing.`);
+  };
+
   const generateMedicalSummary = (patient) => {
     const investigations = db.labOrders.filter((o) => o.patientId === patient.id);
     const prescriptions = db.prescriptions.filter((r) => r.patientId === patient.id);
@@ -561,6 +656,32 @@ function App() {
       setUsers((rows) => rows.map((row) => row.id === user.id ? { ...row, ...result.item } : row));
       notify(`Account ${status.toLowerCase()}.`);
     } catch (error) { notify(error.message, 'error'); }
+  };
+
+  const resetAccountPassword = async (user) => {
+    if (user.id === currentUser?.id) {
+      notify('You cannot reset your own password from this session. Use the password-change screen instead.', 'warning');
+      return;
+    }
+    if (!window.confirm(`Reset the password for ${user.name} (${user.email})? Their existing sessions will be signed out.`)) return;
+    try {
+      const randomBytes = new Uint8Array(12);
+      window.crypto.getRandomValues(randomBytes);
+      const temporaryPassword = `Mdl-${Array.from(randomBytes, (byte) => byte.toString(16).padStart(2, '0')).join('')}!`;
+      const response = await fetch(`/api/v1/users/${encodeURIComponent(user.id)}/reset-password`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}`, 'If-Match': `\"${versionRef.current}\"` },
+        body: JSON.stringify({ password: temporaryPassword }),
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.error || 'Could not reset account password.');
+      versionRef.current = Number(response.headers.get('X-State-Version') || result.stateVersion || versionRef.current + 1);
+      setUsers((rows) => rows.map((row) => row.id === user.id ? { ...row, forcePasswordChange: true } : row));
+      setCredentialNotice({ email: user.email, password: temporaryPassword, active: user.status === 'Active', forcePasswordChange: true, isReset: true });
+      notify(`Temporary password reset for ${user.email}.`);
+    } catch (error) {
+      notify(error.message || 'Could not reset account password.', 'error');
+    }
   };
 
   const deleteAccount = async (user) => {
@@ -625,24 +746,39 @@ function App() {
       });
       setModal(null); notify('Staff profile created. A separate login must be created to grant system access.');
     } else if (modal.type === 'account') {
-      const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-      const selectedRole = form.role;
-      if (!form.name?.trim()) { notify('Full Name is required', 'error'); return; }
-      if (form.name.trim().split(/\s+/).length < 2) { notify('Name too short. Enter full name', 'error'); return; }
-      if (!form.email?.trim()) { notify('Work Email is required', 'error'); return; }
-      if (!emailPattern.test(form.email.trim())) { notify('Invalid email format', 'error'); return; }
-      if (users.some((u) => u.email.toLowerCase() === form.email.trim().toLowerCase())) { notify('Email already in use. Please use a different email', 'error'); return; }
-      if (!selectedRole) { notify('Please select a Role', 'error'); return; }
-      if (!form.contactNo?.trim()) { notify('Contact No is required', 'error'); return; }
-      if (selectedRole !== 'Patient' && !form.department?.trim()) { notify('Please select a Department', 'error'); return; }
+      const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+      const selectedRole = String(form.role || '').trim();
+      const fullName = String(form.name || '').trim().replace(/\s+/g, ' ');
+      const email = String(form.email || '').trim().toLowerCase();
+      const contactNo = String(form.contactNo || '').trim();
+      const password = String(form.password || '');
+      const validDepartments = new Set(['Front desk', 'General Medicine', 'Radiology', 'Pathology', 'Laboratory', 'Dispensary', 'Central Store', 'Finance', 'Administration', ...db.departments.map((department) => department.name)]);
+
+      if (!fullName) { notify('Full Name is required', 'error'); return; }
+      if (fullName.split(/\s+/).length < 2) { notify('Name too short. Enter full name', 'error'); return; }
+      if (!isValidFullName(fullName)) { notify('Full Name contains invalid characters. Use letters, spaces, hyphens, apostrophes or initials.', 'error'); return; }
+      if (!email) { notify('Work Email is required', 'error'); return; }
+      if (!emailPattern.test(email)) { notify('Invalid email format', 'error'); return; }
+      if (users.some((user) => String(user.email || '').trim().toLowerCase() === email)) { notify('Email already in use. Please use a different email', 'error'); return; }
+      if (!selectedRole || !roles.includes(selectedRole)) { notify('Please select a Role', 'error'); return; }
+      if (!contactNo) { notify('Contact No is required', 'error'); return; }
+      if (!isValidContactNumber(contactNo)) { notify('Contact No must contain exactly 10 digits. Do not include +91, spaces or symbols.', 'error'); return; }
+      if (selectedRole !== 'Patient' && !String(form.department || '').trim()) { notify('Please select a Department', 'error'); return; }
+      if (selectedRole !== 'Patient' && !validDepartments.has(String(form.department || '').trim())) { notify('Please select a valid Department', 'error'); return; }
       if (selectedRole === 'Patient' && !form.patientId) { notify('Please select a Patient ID', 'error'); return; }
+      if (selectedRole === 'Patient' && !db.patients.some((patient) => String(patient.id) === String(form.patientId))) { notify('Please select a valid Patient ID', 'error'); return; }
+      if (selectedRole === 'Patient' && form.staffId) { notify('Patient accounts cannot be linked to a staff profile.', 'error'); return; }
+      if (selectedRole !== 'Patient' && form.patientId) { notify('Only Patient accounts can be linked to a Patient ID.', 'error'); return; }
+      if (form.staffId && !db.staff.some((staff) => String(staff.id) === String(form.staffId))) { notify('Please select a valid staff profile.', 'error'); return; }
       if (selectedRole === 'Doctor' && !form.doctorId) { notify('Please select a Doctor profile', 'error'); return; }
-      if (form.password && form.password.length < 8) { notify('Password too weak. Minimum 8 characters required', 'error'); return; }
+      if (selectedRole === 'Doctor' && !db.doctors.some((doctor) => String(doctor.id) === String(form.doctorId))) { notify('Please select a valid Doctor profile.', 'error'); return; }
+      if (selectedRole !== 'Doctor' && form.doctorId) { notify('Only Doctor accounts can be linked to a Doctor profile.', 'error'); return; }
+      if (password && (password.length < 8 || password.length > 128 || !password.trim())) { notify('Password too weak. Minimum 8 characters required', 'error'); return; }
       try {
         const response = await fetch('/api/v1/users', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}`, 'If-Match': `\"${versionRef.current}\"` },
-          body: JSON.stringify({ name: form.name, email: form.email, password: form.password || '', role: form.role, department: form.department || '', contactNo: form.contactNo || '', staffId: form.staffId || null, patientId: form.patientId || null, doctorId: form.doctorId || null, status: form.status === 'on' ? 'Active' : 'Inactive' }),
+          body: JSON.stringify({ name: fullName, email, password, role: selectedRole, department: selectedRole === 'Patient' ? '' : String(form.department || '').trim(), contactNo, staffId: selectedRole === 'Patient' ? null : (form.staffId || null), patientId: selectedRole === 'Patient' ? (form.patientId || null) : null, doctorId: selectedRole === 'Doctor' ? (form.doctorId || null) : null, status: form.status === 'on' ? 'Active' : 'Inactive' }),
         });
         const result = await response.json().catch(() => ({}));
         if (!response.ok) { const detail = result.details?.[0]?.message; throw Object.assign(new Error(detail || result.error || 'Could not create login account.'), { status: response.status }); }
@@ -674,8 +810,23 @@ function App() {
       mutate((data) => data.departments.push({ id: makeId('DEP-', data.departments), name: form.name, head: form.head, floor: form.floor }));
       setModal(null); notify('Department added.');
     } else if (modal.type === 'schedule') {
-      mutate((data) => data.schedules.unshift({ id: makeId('SCH-', data.schedules), name: form.name, role: form.role, department: form.department, day: form.day, time: form.time, location: form.location, status: 'Scheduled' }));
-      setModal(null); notify('Schedule added.');
+      if (role !== 'Admin') { notify('Only Admin can create or manage staff schedules.', 'error'); return; }
+      const [profileType, profileId] = String(form.profileRef || '').split(':');
+      const profile = profileType === 'doctor'
+        ? db.doctors.find((row) => String(row.id) === profileId)
+        : profileType === 'staff' ? db.staff.find((row) => String(row.id) === profileId) : null;
+      const linkedAccount = profileType === 'doctor'
+        ? users.find((user) => String(user.doctorId || '') === profileId && user.status === 'Active')
+        : users.find((user) => String(user.staffId || '') === profileId && user.status === 'Active');
+      if (!profile || !linkedAccount) { notify('Select an active login account linked to a staff or doctor profile.', 'error'); return; }
+      const scheduleRole = profileType === 'doctor' ? 'Doctor' : profile.role;
+      mutate((data) => data.schedules.unshift({
+        id: makeId('SCH-', data.schedules), name: profile.name, role: scheduleRole,
+        department: profile.department || form.department || '', day: form.day, time: form.time,
+        location: form.location, status: 'Scheduled', userId: linkedAccount.id,
+        staffId: profileType === 'staff' ? profile.id : '', doctorId: profileType === 'doctor' ? profile.id : '',
+      }));
+      setModal(null); notify(`Schedule assigned to ${profile.name}.`);
     } else if (modal.type === 'settings') {
       mutate((data) => { data.config.taxPercent = Number(form.taxPercent); data.config.discountPercent = Number(form.discountPercent); data.config.hospitalName = form.hospitalName; });
       setModal(null); notify('Billing configuration saved.');
@@ -692,8 +843,18 @@ function App() {
   const openNewPatient = () => setModal({ type: 'patient' });
   const openClinical = (patient) => setModal({ type: 'clinical', item: patient });
   const openLabResult = (order) => setModal({ type: 'labResult', item: order });
-  const q = search.trim().toLowerCase();
+  const openDispensaryInventory = () => { setDispensaryInitialTab('Inventory'); setPage('dispensary'); };
+  const openStoreInventory = () => { setStoreInitialTab('Stock'); setPage('store'); };
   const matches = (...parts) => !q || parts.some((part) => String(part ?? '').toLowerCase().includes(q));
+  const openSearchResult = (result) => {
+    if (!result) return;
+    setActivePage(result.page);
+    setSearchOpen(false);
+    // Keep the search phrase so the destination worklist is filtered to the selected record.
+    setSearch(search);
+    setActiveSearchIndex(0);
+    if (typeof window !== 'undefined' && window.matchMedia('(max-width: 700px)').matches) setSidebarOpen(false);
+  };
 
   return <div className={`app-shell ${sidebarOpen ? 'sidebar-visible' : 'sidebar-hidden'}`}>
     <aside id="primary-navigation" className={`sidebar ${sidebarOpen ? 'sidebar-open' : ''}`} aria-label="Primary navigation">
@@ -708,33 +869,33 @@ function App() {
       </nav>
       <div className="sidebar-spacer" />
       <div className="support-card"><div className="support-icon"><ShieldCheck size={18} /></div><strong>Secure workspace</strong><p>Demo data only. Clinical decisions require verified records.</p><button onClick={() => notify('Use the administration area to review demo settings.', 'info')}>Workspace guide <ArrowRight size={13} /></button></div>
-      <div className="sidebar-profile"><Avatar name={currentUser.name} size="sm" /><div className="profile-copy"><strong>{currentUser.name}</strong><small>{rolePortalByRole[currentUser.role]?.label || currentUser.role} access</small></div><button className="mini-icon" title="Administration" onClick={() => role === 'Admin' ? setPage('administration') : notify('Switch roles from the header to preview another workspace.', 'info')}><MoreHorizontal size={18} /></button></div>
+      <div className="sidebar-profile"><Avatar name={currentUser.name} size="sm" /><div className="profile-copy"><strong>{currentUser.name}</strong><small>{rolePortalByRole[currentUser.role]?.label || currentUser.role} access</small></div><button className="mini-icon" title="Administration" onClick={() => role === 'Admin' ? setPage('administration') : notify('Administration is available to Admin accounts only.', 'info')}><MoreHorizontal size={18} /></button></div>
     </aside>
     {sidebarOpen && <button className="mobile-scrim" aria-label="Close navigation" onClick={() => setSidebarOpen(false)} />}
 
     <main className="main-area">
       <header className="topbar">
         <div className="topbar-left"><button className="mobile-menu icon-button" onClick={() => setSidebarOpen((open) => !open)} aria-label={sidebarOpen ? 'Collapse navigation' : 'Open navigation'} aria-expanded={sidebarOpen} aria-controls="primary-navigation" title={sidebarOpen ? 'Collapse navigation' : 'Open navigation'}><Menu size={20} /></button><div className="breadcrumb"><span>Workspace</span><ChevronRight size={14} /><strong>{activeNav.label}</strong></div></div>
-        <div className="topbar-actions"><div className="search-wrap"><Search size={17} /><input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search patients, tests, bills…" aria-label="Search current page" /><kbd>⌘ K</kbd></div><div className="role-switch"><span>Preview workspace</span><select aria-label="Preview role" title={currentUser.role === 'Admin' ? 'Admin-only visual preview; server permissions still follow the signed-in account' : 'Your role is assigned by your account'} disabled={currentUser.role !== 'Admin'} value={role} onChange={(e) => { const next = e.target.value; setRole(next); const permitted = navItems.filter((n) => n.groups.includes(next)); if (!permitted.some((n) => n.id === activePage)) setActivePage('dashboard'); }}><option value="Admin">Admin</option>{roles.filter((r) => r !== 'Admin').map((r) => <option value={r} key={r}>{rolePortalByRole[r]?.label || r}</option>)}</select><ChevronDown size={14} /></div><button className="notification-button" onClick={() => setPage('dashboard')} aria-label="Notifications"><Bell size={18} /><i /></button><button className="logout-button" onClick={signOut} title="Sign out"><LogOut size={15}/><span>Sign out</span></button><Avatar name={currentUser.name} size="sm" tone="teal" /></div>
+        <div className="topbar-actions"><div className={`search-wrap ${searchOpen && q ? 'search-open' : ''}`} ref={searchWrapRef}><Search size={17} /><input ref={searchInputRef} value={search} onChange={(e) => { setSearch(e.target.value); setSearchOpen(true); setActiveSearchIndex(0); }} onFocus={() => setSearchOpen(true)} onKeyDown={(event) => { if (event.key === 'Enter' && searchResults.length) { event.preventDefault(); openSearchResult(searchResults[Math.min(activeSearchIndex, searchResults.length - 1)]); } else if (event.key === 'ArrowDown' && searchResults.length) { event.preventDefault(); setActiveSearchIndex((index) => Math.min(index + 1, searchResults.length - 1)); } else if (event.key === 'ArrowUp' && searchResults.length) { event.preventDefault(); setActiveSearchIndex((index) => Math.max(0, index - 1)); } else if (event.key === 'Escape') setSearchOpen(false); }} placeholder={searchPlaceholder} aria-label="Search MLDIS records" aria-autocomplete="list" aria-expanded={searchOpen && Boolean(q)} aria-controls="global-search-results" /><kbd>Ctrl K</kbd>{search && <button type="button" className="search-clear" aria-label="Clear search" onClick={() => { setSearch(''); setSearchOpen(false); searchInputRef.current?.focus(); }}><X size={14}/></button>}{searchOpen && q && <div className="global-search-results" id="global-search-results" role="listbox" aria-label="Search results">{searchResults.length ? searchResults.map((result, index) => <button type="button" role="option" aria-selected={index === activeSearchIndex} key={result.id} className={`global-search-result ${index === activeSearchIndex ? 'selected' : ''}`} onMouseEnter={() => setActiveSearchIndex(index)} onClick={() => openSearchResult(result)}><span className="global-search-result-icon"><Search size={14}/></span><span className="global-search-result-copy"><strong>{result.title}</strong><small>{result.subtitle}</small></span><span className="global-search-result-type">{result.type}</span></button>) : <div className="global-search-empty"><strong>No matching records</strong><span>Try a patient name, ID, test, medicine, invoice or receipt.</span></div>}</div>}</div><button className="notification-button" onClick={() => setPage('dashboard')} aria-label="Notifications"><Bell size={18} /><i /></button><button className="logout-button" onClick={signOut} title="Sign out"><LogOut size={15}/><span>Sign out</span></button><Avatar name={currentUser.name} size="sm" tone="teal" /></div>
       </header>
 
       <div className="page-content">
         <div className="page-heading"><div><div className="eyebrow">MEDILAB OPERATIONS <span>•</span> {new Date().toLocaleDateString('en-IN', { weekday: 'long', day: 'numeric', month: 'long' }).toUpperCase()}</div><h1>{pageMeta[activePage][0]}</h1><p>{pageMeta[activePage][1]}</p></div><div className="heading-actions">{activePage === 'patients' && role !== 'Billing Clerk' && <button className="button button-primary" onClick={openNewPatient}><Plus size={16} /> Register patient</button>}{activePage === 'schedules' && <button className="button button-primary" onClick={() => setModal({ type: 'schedule' })}><Plus size={16} /> Add schedule</button>}{activePage === 'administration' && <button className="button button-primary" onClick={() => setModal({ type: 'staff' })}><UserPlus size={16} /> Add staff</button>}{activePage === 'laboratory' && role === 'Lab Technician' && <span className="access-chip"><ShieldCheck size={14} /> Lab access</span>}{activePage === 'dashboard' && <span className="synced-chip"><span /> {storageMode === 'mysql' ? (savedAt ? `MySQL saved ${savedAt}` : 'MySQL connected') : storageMode === 'connecting' ? 'Connecting to database…' : 'Sync error · not saved'}</span>}</div></div>
 
-        {activePage === 'dashboard' && <Dashboard db={db} counts={counts} role={role} currentUser={currentUser} doctorId={resolveCurrentDoctorId(db, currentUser, role)} setPage={setPage} openNewPatient={openNewPatient} openClinical={openClinical} notify={notify} />}
-        {activePage === 'patients' && <PatientsPage db={db} role={role} doctorId={resolveCurrentDoctorId(db, currentUser, role)} searchMatches={matches} openNewPatient={openNewPatient} openClinical={openClinical} dischargePatient={dischargePatient} patientFilter={patientFilter} setPatientFilter={setPatientFilter} setPage={setPage} notify={notify} generateSummary={generateMedicalSummary} />}
-        {activePage === 'laboratory' && <LaboratoryPage db={db} role={role} searchMatches={matches} labFilter={labFilter} setLabFilter={setLabFilter} openLabResult={openLabResult} openBooking={() => setModal({ type: 'labBooking' })} mutate={mutate} notify={notify} addActivity={addActivity} />}
-        {activePage === 'dispensary' && <DispensaryPage db={db} role={role} searchMatches={matches} issuePrescription={issuePrescription} openMedicine={(item) => setModal({ type: 'medicine', item })} openNewMedicine={() => setModal({ type: 'medicine' })} requestRefill={requestRefill} mutate={mutate} notify={notify} />}
-        {activePage === 'store' && <StorePage db={db} searchMatches={matches} fulfillRequisition={fulfillRequisition} mutate={mutate} notify={notify} openCentralStock={() => setModal({ type: 'centralStock' })} />}
-        {activePage === 'billing' && <BillingPage db={db} role={role} searchMatches={matches} billFilter={billFilter} setBillFilter={setBillFilter} onPay={(bill) => setModal({ type: 'payment', item: bill })} generateDuplicate={generateDuplicate} notify={notify} />}
-        {activePage === 'schedules' && <SchedulesPage db={db} searchMatches={matches} openNew={() => setModal({ type: 'schedule' })} />}
-        {activePage === 'administration' && <AdministrationPage db={db} users={users} usersLoading={usersLoading} currentUser={currentUser} openStaff={() => setModal({ type: 'staff' })} openAccount={() => setModal({ type: 'account' })} openDepartment={() => setModal({ type: 'department' })} openSettings={() => setModal({ type: 'settings' })} updateAccountStatus={updateAccountStatus} deleteAccount={deleteAccount} />}
+        {activePage === 'dashboard' && <Dashboard db={db} counts={counts} role={role} currentUser={currentUser} doctorId={resolveCurrentDoctorId(db, currentUser, role)} setPage={setPage} openNewPatient={openNewPatient} openClinical={openClinical} openLabBooking={() => setModal({ type: 'labBooking' })} openLabResult={openLabResult} openMedicine={(item) => setModal({ type: 'medicine', item })} openNewMedicine={() => setModal({ type: 'medicine' })} openDispensaryInventory={openDispensaryInventory} openStoreInventory={openStoreInventory} printLabReport={printLabReport} notify={notify} />}
+        {activePage === 'patients' && canAccessPatientRegistry(role) && <PatientsPage db={db} role={role} doctorId={resolveCurrentDoctorId(db, currentUser, role)} searchMatches={matches} openNewPatient={openNewPatient} openClinical={openClinical} dischargePatient={dischargePatient} patientFilter={patientFilter} setPatientFilter={setPatientFilter} setPage={setPage} notify={notify} generateSummary={generateMedicalSummary} />}
+        {activePage === 'laboratory' && <LaboratoryPage db={db} role={role} searchMatches={matches} labFilter={labFilter} setLabFilter={setLabFilter} openLabResult={openLabResult} printLabReport={printLabReport} openBooking={() => setModal({ type: 'labBooking' })} mutate={mutate} notify={notify} addActivity={addActivity} />}
+        {activePage === 'dispensary' && <DispensaryPage db={db} role={role} initialTab={dispensaryInitialTab} searchMatches={matches} issuePrescription={issuePrescription} openMedicine={(item) => setModal({ type: 'medicine', item })} openNewMedicine={() => setModal({ type: 'medicine' })} requestRefill={requestRefill} mutate={mutate} notify={notify} />}
+        {activePage === 'store' && <StorePage db={db} initialTab={storeInitialTab} searchMatches={matches} fulfillRequisition={fulfillRequisition} mutate={mutate} notify={notify} openCentralStock={() => setModal({ type: 'centralStock' })} />}
+        {activePage === 'billing' && canAccessBillingPage(role) && <BillingPage db={db} role={role} searchMatches={matches} billFilter={billFilter} setBillFilter={setBillFilter} onPay={(bill) => setModal({ type: 'payment', item: bill })} generateDuplicate={generateDuplicate} notify={notify} />}
+        {activePage === 'schedules' && role === 'Admin' && <SchedulesPage db={db} searchMatches={matches} openNew={() => setModal({ type: 'schedule' })} />}
+        {activePage === 'administration' && <AdministrationPage db={db} users={users} usersLoading={usersLoading} currentUser={currentUser} openStaff={() => setModal({ type: 'staff' })} openAccount={() => setModal({ type: 'account' })} openDepartment={() => setModal({ type: 'department' })} openSettings={() => setModal({ type: 'settings' })} updateAccountStatus={updateAccountStatus} resetAccountPassword={resetAccountPassword} deleteAccount={deleteAccount} />}
 
         <footer className="page-footer"><span>© {new Date().getFullYear()} MediLab Clinical Centre <span className="footer-dot">•</span> MLDIS v1.0</span><span><span className="footer-status" /> Local demo environment <span className="footer-dot">•</span> Not for live patient care</span></footer>
       </div>
     </main>
 
-    {modal && <AppModal modal={modal} db={db} currentUser={currentUser} onClose={() => setModal(null)} onSubmit={handleFormSave} />}
+    {modal && <AppModal modal={modal} db={db} users={users} currentUser={currentUser} onClose={() => setModal(null)} onSubmit={handleFormSave} />}
     {credentialNotice && <CredentialModal notice={credentialNotice} onClose={() => setCredentialNotice(null)} />}
     {toast && <div className={`toast toast-${toast.kind}`}><span className="toast-icon">{toast.kind === 'error' ? <AlertCircle size={17} /> : toast.kind === 'warning' ? <AlertCircle size={17} /> : toast.kind === 'info' ? <Activity size={17} /> : <CheckCircle2 size={17} />}</span><span>{toast.message}</span><button onClick={() => setToast(null)} aria-label="Dismiss notification"><X size={16} /></button></div>}
   </div>;
@@ -750,14 +911,18 @@ function resolveCurrentDoctorId(db, currentUser, role) {
   return db.doctors.find((doctor) => names.includes(normalizeName(doctor.name)))?.id || null;
 }
 
-function Dashboard({ db, counts, role, currentUser, doctorId, setPage, openNewPatient, openClinical, notify }) {
+function Dashboard({ db, counts, role, currentUser, doctorId, setPage, openNewPatient, openClinical, openLabBooking, openLabResult, openMedicine, openNewMedicine, openDispensaryInventory, openStoreInventory, printLabReport, notify }) {
   const doctorScoped = (rows) => role === 'Doctor' ? rows.filter((row) => doctorId && row.doctorId === doctorId) : rows;
   const doctorPatients = role === 'Doctor' ? db.patients.filter((patient) => doctorId && patient.doctorId === doctorId) : db.patients;
+  const primaryDoctorPatient = doctorPatients.find((patient) => patient.status !== 'Discharged') || doctorPatients[0] || null;
+  const openDoctorCase = () => primaryDoctorPatient ? openClinical(primaryDoctorPatient) : setPage('laboratory');
   const doctorOrders = doctorScoped(db.labOrders);
   const doctorPrescriptions = doctorScoped(db.prescriptions);
   const pendingOrders = doctorOrders.filter((o) => ['Pending', 'In Progress'].includes(o.status));
   const criticalStock = db.inventory.filter((m) => m.stock <= m.minStock);
-  const recentPatients = [...db.patients].sort((a, b) => b.registered.localeCompare(a.registered)).slice(0, 5);
+  // The API redacts registration dates for non-admin roles. The recent-patient
+  // operational list is only used by Admin, so never sort redacted patient rows.
+  const recentPatients = getRecentPatientsForDashboard(db.patients, role, 5);
   const barData = [38, 56, 43, 76, 63, 89, 68];
   const pendingRx = doctorPrescriptions.filter((r) => r.status === 'Pending');
   const openReqs = db.requisitions.filter((r) => r.status === 'Requested');
@@ -777,7 +942,7 @@ function Dashboard({ db, counts, role, currentUser, doctorId, setPage, openNewPa
     ['Registered today', counts.patientsToday, 'New visit records', UserPlus, 'Registration desk', 'blue', 'patients'],
     ['Awaiting triage', db.patients.filter(p => p.status === 'Registered').length, 'Not yet under care', Clock3, 'Needs attention', 'amber', 'patients'],
     ['Active encounters', activeCases.length, 'Registered or under care', Users, 'Patient flow', 'green', 'patients'],
-    ['Departments', db.departments.length, 'Available for assignment', Hospital, 'Care routing', 'rose', 'schedules'],
+    ['Departments', db.departments.length, 'Available for assignment', Hospital, 'Care routing', 'rose', 'laboratory'],
   ];
   else if (role === 'Doctor') metrics = [
     ['Assigned active cases', doctorPatients.filter(p => p.status !== 'Discharged').length, doctorId ? (db.doctors.find((d) => d.id === doctorId)?.name || 'Assigned cases') : 'No doctor profile linked', Stethoscope, 'Clinical inbox', 'blue', 'patients'],
@@ -817,7 +982,7 @@ function Dashboard({ db, counts, role, currentUser, doctorId, setPage, openNewPa
   ];
   const action = role === 'Patient' ? { label: 'View my reports', icon: FlaskConical, click: () => setPage('laboratory') }
     : role === 'Admin' || role === 'Registration' ? { label: 'New registration', icon: UserPlus, click: openNewPatient }
-    : role === 'Doctor' ? { label: 'Open clinical inbox', icon: Stethoscope, click: () => setPage('patients') }
+    : role === 'Doctor' ? { label: 'Open clinical inbox', icon: Stethoscope, click: openDoctorCase }
     : role === 'Lab Technician' ? { label: 'Open lab worklist', icon: FlaskConical, click: () => setPage('laboratory') }
     : role === 'Dispensary Staff' ? { label: 'Issue prescription', icon: Pill, click: () => setPage('dispensary') }
     : role === 'Store Manager' ? { label: 'Review requisitions', icon: Truck, click: () => setPage('store') }
@@ -825,8 +990,9 @@ function Dashboard({ db, counts, role, currentUser, doctorId, setPage, openNewPa
   const ActionIcon = action.icon;
   return <>
     <div className="welcome-strip"><div className="welcome-copy"><span className="welcome-kicker"><Zap size={13} /> {currentUser?.name || role} · {rolePortalByRole[role]?.label.toUpperCase() || role.toUpperCase()} WORKSPACE</span><h2>Good evening, {String(currentUser?.name || role).trim().split(/\s+/)[0]} <span>✦</span></h2><p>{role === 'Admin' ? 'Here’s what is happening across your clinical workspace today.' : `Your ${rolePortalByRole[role]?.label.toLowerCase() || role.toLowerCase()} dashboard and assigned work for today.`}</p></div><div className="welcome-art"><div className="art-orbit orbit-one"/><div className="art-orbit orbit-two"/><div className="art-cross"><Plus size={29} /></div><div className="art-pill"><HeartPulse size={22} /></div><span className="art-spark spark-a">✦</span><span className="art-spark spark-b">✧</span></div><button className="welcome-cta" onClick={action.click}><ActionIcon size={16} /> {action.label} <ArrowRight size={15} /></button></div>
-    <div className="stat-grid">{metrics.map(([label, value, note, icon, trend, tone, page, compact]) => <StatCard key={label} label={label} value={value} note={note} icon={icon} trend={trend} tone={tone} onClick={() => setPage(page)} compact={compact} />)}</div>
-    {role !== 'Admin' && <RoleFocus db={db} role={role} doctorId={doctorId} setPage={setPage} openNewPatient={openNewPatient} openClinical={openClinical} notify={notify} />}
+    <div className="stat-grid">{metrics.map(([label, value, note, icon, trend, tone, page, compact]) => <StatCard key={label} label={label} value={value} note={note} icon={icon} trend={trend} tone={tone} onClick={() => role === 'Doctor' && page === 'patients' ? openDoctorCase() : setPage(page)} compact={compact} />)}</div>
+    <StructuredWorkflowDashboard db={db} role={role} currentUser={currentUser} doctorId={doctorId} setPage={setPage} openNewPatient={openNewPatient} openClinical={openClinical} openLabBooking={openLabBooking} openLabResult={openLabResult} openMedicine={openMedicine} openNewMedicine={openNewMedicine} openDispensaryInventory={openDispensaryInventory} openStoreInventory={openStoreInventory} printLabReport={printLabReport} notify={notify} />
+    <PersonalSchedulePanel db={db} role={role} currentUser={currentUser} />
 
     {role === 'Admin' && <>
     <div className="dashboard-grid dashboard-grid-main">
@@ -842,28 +1008,184 @@ function Dashboard({ db, counts, role, currentUser, doctorId, setPage, openNewPa
   </>;
 }
 
-function RoleFocus({ db, role, doctorId, setPage, openNewPatient, openClinical, notify }) {
-  const pendingTests = db.labOrders.filter((o) => ['Pending', 'In Progress'].includes(o.status));
-  const reports = db.labOrders.filter((o) => o.status === 'Reported');
-  const pendingRx = db.prescriptions.filter((r) => r.status === 'Pending');
-  const openReqs = db.requisitions.filter((r) => r.status === 'Requested');
-  const pendingBills = db.bills.filter((b) => b.payment !== 'Paid');
-  const dischargedUnbilled = db.patients.filter((p) => p.status === 'Discharged' && !db.bills.some((b) => b.patientId === p.id));
-  const config = {
-    'Registration': { title: 'Registration desk · today’s workload', desc: 'Keep new visits moving into the right department.', count: db.patients.filter((p) => p.registered === todayISO()).length, unit: 'registrations today', action: 'Register patient', page: 'patients', icon: UserPlus, items: db.patients.filter((p) => p.status === 'Registered').slice(0, 3).map((p) => ({ title: p.name, detail: `${p.id} · ${p.department}`, status: p.status, click: () => openClinical(p) })) },
-    'Doctor': { title: 'Clinical inbox', desc: 'Review cases, result reports and prescribing follow-ups.', count: reports.filter((o) => doctorId && o.doctorId === doctorId).length, unit: 'reports to review', action: 'Open patient registry', page: 'patients', icon: Stethoscope, items: db.patients.filter((p) => doctorId && p.doctorId === doctorId && p.status !== 'Discharged').slice(0, 3).map((p) => ({ title: p.name, detail: `${p.department} · ${p.id}`, status: p.status, click: () => openClinical(p) })) },
-    'Lab Technician': { title: 'Laboratory worklist', desc: 'Prioritize pending collections and reports awaiting verification.', count: pendingTests.length, unit: 'tests in progress / pending', action: 'Open lab worklist', page: 'laboratory', icon: FlaskConical, items: [...pendingTests.slice(0, 2).map((o) => ({ title: db.tests.find((t) => t.id === o.testId)?.name || o.testId, detail: `${db.patients.find((p) => p.id === o.patientId)?.name || o.patientId} · ${o.id}`, status: o.status, click: () => setPage('laboratory') })), ...reports.slice(0, 1).map((o) => ({ title: db.tests.find((t) => t.id === o.testId)?.name || o.testId, detail: 'Report awaiting verification', status: o.status, click: () => setPage('laboratory') }))] },
-    'Dispensary Staff': { title: 'Dispensary counter', desc: 'Issue queued prescriptions and watch stock thresholds.', count: pendingRx.length, unit: 'prescriptions to issue', action: 'Open dispensary', page: 'dispensary', icon: Pill, items: pendingRx.slice(0, 3).map((r) => ({ title: r.medicineName, detail: `${db.patients.find((p) => p.id === r.patientId)?.name || r.patientId} · Qty ${r.quantity}`, status: r.status, click: () => setPage('dispensary') })) },
-    'Store Manager': { title: 'Central store requests', desc: 'Review open requisitions and replenish dispensary inventory.', count: openReqs.length, unit: 'refills awaiting issue', action: 'Open central store', page: 'store', icon: Truck, items: openReqs.slice(0, 3).map((r) => ({ title: r.medicineName, detail: `${r.id} · ${r.quantity} units`, status: r.status, click: () => setPage('store') })) },
-    'Billing Clerk': { title: 'Billing desk', desc: 'Follow up unpaid invoices and confirm discharge billing.', count: pendingBills.length, unit: 'invoices outstanding', action: 'Open billing ledger', page: 'billing', icon: CreditCard, items: [...pendingBills.slice(0, 2).map((b) => ({ title: b.id, detail: `${db.patients.find((p) => p.id === b.patientId)?.name || b.patientId} · ${currency(b.total)}`, status: b.payment, click: () => setPage('billing') })), ...dischargedUnbilled.slice(0, 1).map((p) => ({ title: p.name, detail: 'Discharged · no invoice linked', status: 'Pending', click: () => notify('Use patient discharge workflow to create the invoice.', 'info') }))] },
-    'Patient': { title: 'My patient portal', desc: 'View your investigation progress, diagnostic reports and invoices linked to your Patient ID.', count: db.labOrders.filter((o) => ['Reported', 'Verified'].includes(o.status)).length, unit: 'reports available', action: 'View my reports', page: 'laboratory', icon: HeartPulse, items: [
-      ...db.labOrders.slice(0, 2).map((o) => ({ title: db.tests.find((t) => t.id === o.testId)?.name || 'Investigation', detail: `${o.reportId || o.id} · ${humanDate(o.generatedDate || o.ordered)}`, status: o.status, click: () => setPage('laboratory') })),
-      ...pendingBills.slice(0, 1).map((b) => ({ title: b.id, detail: `Invoice balance · ${currency(Math.max(0, Number(b.total || 0) - Number(b.amountPaid || 0)))}`, status: b.payment, click: () => setPage('billing') })),
-    ] },
-  }[role];
-  if (!config) return null;
-  const Icon = config.icon;
-  return <section className="role-focus panel"><div className="role-focus-main"><div className="role-focus-icon"><Icon size={19}/></div><div className="role-focus-copy"><span className="eyebrow">YOUR WORKSPACE</span><h3>{config.title}</h3><p>{config.desc}</p><div className="role-focus-number"><strong>{config.count}</strong><span>{config.unit}</span></div></div></div><div className="role-focus-list">{config.items.length ? config.items.map((it, i) => <button key={`${it.title}-${i}`} onClick={it.click}><span className="role-focus-row-copy"><strong>{it.title}</strong><small>{it.detail}</small></span><StatusBadge>{it.status}</StatusBadge><ChevronRight size={14}/></button>) : <div className="role-focus-empty"><CheckCircle2 size={16}/><span>Nothing urgent is queued right now.</span></div>}<button className="role-focus-action" onClick={() => config.page === 'patients' && role === 'Registration' ? openNewPatient() : setPage(config.page)}>{role === 'Registration' ? 'Start registration' : config.action}<ArrowRight size={14}/></button></div></section>;
+function StructuredWorkflowDashboard({ db, role, currentUser, doctorId, setPage, openNewPatient, openClinical, openLabBooking, openLabResult, openMedicine, openNewMedicine, openDispensaryInventory, openStoreInventory, printLabReport, notify }) {
+  const patientId = String(currentUser?.patientId || '');
+  const ownPatients = role === 'Patient'
+    ? db.patients.filter((patient) => String(patient.id) === patientId)
+    : role === 'Doctor'
+      ? db.patients.filter((patient) => doctorId && String(patient.doctorId) === String(doctorId))
+      : db.patients;
+  const ownOrders = role === 'Patient'
+    ? db.labOrders.filter((order) => String(order.patientId) === patientId)
+    : role === 'Doctor'
+      ? db.labOrders.filter((order) => doctorId && String(order.doctorId) === String(doctorId))
+      : role === 'Lab Technician'
+        ? db.labOrders.filter((order) => !order.technicianId || String(order.technicianId) === String(currentUser?.staffId || ''))
+        : db.labOrders;
+  const ownBills = role === 'Patient' ? db.bills.filter((bill) => String(bill.patientId) === patientId) : db.bills;
+  const ownReceipts = role === 'Patient' ? db.paymentReceipts.filter((receipt) => String(receipt.patientId) === patientId) : db.paymentReceipts;
+  const ownPrescriptions = role === 'Doctor'
+    ? db.prescriptions.filter((prescription) => doctorId && String(prescription.doctorId) === String(doctorId))
+    : db.prescriptions;
+  const activePatients = ownPatients.filter((patient) => patient.status !== 'Discharged');
+  const pendingBookings = ownOrders.filter((order) => ['Pending', 'In Progress'].includes(order.status));
+  const reportableOrders = ownOrders.filter((order) => ['Reported', 'Verified'].includes(order.status));
+  const pendingResults = ownOrders.filter((order) => ['Pending', 'In Progress'].includes(order.status));
+  const pendingPrescriptions = ownPrescriptions.filter((prescription) => prescription.status === 'Pending');
+  const lowStock = db.inventory.filter((medicine) => Number(medicine.stock) <= Number(medicine.minStock));
+  const openRequisitions = db.requisitions.filter((request) => request.status === 'Requested');
+  const pendingBills = ownBills.filter((bill) => bill.payment !== 'Paid');
+  const dueAmount = pendingBills.reduce((sum, bill) => sum + Math.max(0, Number(bill.total || 0) - Number(bill.amountPaid || 0)), 0);
+  const reportToPrint = [...reportableOrders].sort((a, b) => String(b.generatedDate || b.ordered || '').localeCompare(String(a.generatedDate || a.ordered || '')))[0];
+  const resultToCapture = pendingResults[0];
+  const primaryPatient = activePatients[0] || ownPatients[0];
+  const generatedCount = ownOrders.filter((order) => Boolean(order.reportId)).length;
+  const bookingCount = ownOrders.length;
+  const stockTarget = lowStock[0] || db.inventory[0] || null;
+
+  const card = (title, description, icon, tone, count, countLabel, steps, primaryLabel, primaryAction, secondaryLabel, secondaryAction) => ({
+    title, description, icon, tone, count, countLabel, steps, primaryLabel, primaryAction, secondaryLabel, secondaryAction,
+  });
+  const cardsByRole = {
+    Admin: [
+      card('User Management', 'Control login credentials, staff profiles and access status.', UserCog, 'blue', db.staff.length, 'staff profiles', [
+        ['Verify Login', 'Check credentials and assigned role.', 'Server verified'],
+        ['Register User', 'Create a staff login and link its profile.', 'Admin action'],
+        ['Update / Reset Profile', 'Manage account details and password reset.', 'Admin action'],
+        ['Access Status', 'Activate or deactivate account access.', 'Live status'],
+      ], 'Manage users', () => setPage('administration')),
+      card('Patient Management', 'Register, verify, search and maintain patient records.', Users, 'teal', db.patients.length, 'patient records', [
+        ['Register New Patient', 'Capture patient details and care assignment.', 'Registration'],
+        ['Create Patient ID', 'Generate a unique ID when registration is saved.', 'Automatic'],
+        ['Patient Search & Verification', 'Find a patient record and validate the ID.', 'Search'],
+        ['Update Patient Profile', 'Review and update the patient case record.', 'Record update'],
+      ], 'Register patient', openNewPatient, 'Open patient registry', () => setPage('patients')),
+      card('Lab Booking', 'Validate the patient and schedule diagnostic investigations.', FlaskConical, 'purple', bookingCount, 'bookings', [
+        ['Verify Patient', 'Select a valid Patient ID before booking.', 'Validation'],
+        ['Select / Schedule Test', 'Choose test code, test name and booking date.', 'Booking'],
+        ['View Appointment', 'Review the scheduled investigation.', 'Appointment'],
+        ['Scheduled Booking Info', 'Track pending and active bookings.', `${pendingBookings.length} pending`],
+      ], 'Book lab / radiology test', openLabBooking, 'View appointments', () => setPage('laboratory')),
+      card('Report Generation', 'Capture measured values and prepare diagnostic reports.', FileBarChart2, 'violet', generatedCount, 'reports generated', [
+        ['Capture Results', 'Enter test result values for a booked investigation.', `${pendingResults.length} to process`],
+        ['Test Results & Parameters', 'Record parameter values and reference ranges.', 'Data entry'],
+        ['Format Diagnostic Report', 'Save the report with a generated Report ID.', 'Report format'],
+        ['Store & Print Report', 'Keep the report in the patient record and print a copy.', `${reportableOrders.length} available`],
+      ], 'Open report workflow', () => setPage('laboratory'), 'Print latest report', () => reportToPrint ? printLabReport(reportToPrint) : notify('No saved diagnostic report is available to print.', 'info')),
+      card('Order Medicine', 'Check availability, update dispensary stock and manage orders.', Pill, 'orange', pendingPrescriptions.length, 'orders awaiting issue', [
+        ['Check Drug Availability', 'Compare prescribed quantity with available stock.', `${lowStock.length} low-stock items`],
+        ['Update Inventory Stock', 'Maintain medicine quantity, batch and reorder level.', 'Inventory'],
+        ['Cancel Order', 'Cancel an unissued pending medicine order.', 'Pending only'],
+      ], 'Open medicine orders', () => setPage('dispensary'), 'Update inventory stock', () => stockTarget ? openMedicine(stockTarget) : openNewMedicine()),
+      card('Billing & Payment', 'Generate invoices, verify due amounts and record receipts.', CreditCard, 'green', pendingBills.length, 'bills awaiting payment', [
+        ['Generate Bill', 'A discharge creates the linked invoice.', 'On discharge'],
+        ['Fetch & Verify Bill', 'Check Bill ID, patient and amount due.', 'Bill lookup'],
+        ['Authenticate Payment', 'Record payment mode and demo authorization status.', 'Demo payment'],
+        ['Generate Receipt', 'Create a payment receipt after successful settlement.', `${ownReceipts.length} receipts`],
+      ], 'Open billing & payment', () => setPage('billing')),
+    ],
+    Registration: [
+      card('Patient Management', 'Registration details, unique Patient ID and profile verification.', UserPlus, 'teal', db.patients.filter((patient) => patient.registered === todayISO()).length, 'registered today', [
+        ['Register New Patient', 'Enter name, age, gender, contact and address.', 'New record'],
+        ['Create Patient ID', 'The application generates the ID when saved.', 'Automatic'],
+        ['Patient Search & Verification', 'Find an existing record by name or Patient ID.', 'Search'],
+        ['Update Patient Profile', 'Open and review registration details.', 'Profile'],
+      ], 'Register new patient', openNewPatient, 'Search patients', () => setPage('patients')),
+      card('Lab Booking', 'Validate a patient and schedule lab or radiology tests.', CalendarDays, 'purple', bookingCount, 'scheduled bookings', [
+        ['Verify Patient', 'Confirm the Patient ID against registration records.', 'Required'],
+        ['Select / Schedule Test', 'Choose the test code and a booking date.', 'Booking'],
+        ['View Appointment', 'Open the current appointment list.', 'Calendar'],
+        ['Scheduled Booking Info', 'Follow booking status and referring doctor.', `${pendingBookings.length} active`],
+      ], 'Schedule a test', openLabBooking, 'View appointments', () => setPage('laboratory')),
+    ],
+    Doctor: [
+      card('Clinical Case Management', 'Review assigned cases and update clinical case details without opening the Patient Registry.', Stethoscope, 'teal', activePatients.length, 'assigned active cases', [
+        ['Patient Search & Verification', 'Open records linked to your doctor profile.', 'Assigned only'],
+        ['Read Patient Record', 'Review demographics and prior investigations.', 'Clinical review'],
+        ['Update Patient Profile', 'Save the clinical case summary.', 'Case summary'],
+      ], 'Open assigned patient', () => primaryPatient ? openClinical(primaryPatient) : setPage('laboratory'), 'View assigned investigations', () => setPage('laboratory')),
+      card('Lab Booking', 'Create investigation requests from an assigned clinical case.', FlaskConical, 'purple', pendingBookings.length, 'open test requests', [
+        ['Verify Patient', 'Open the assigned case before requesting a test.', 'Assigned only'],
+        ['Select / Schedule Test', 'Add a diagnostic investigation from the case.', 'Test request'],
+        ['View Appointment', 'Review the investigation status and appointment.', 'Status'],
+      ], 'Open a clinical case', () => primaryPatient ? openClinical(primaryPatient) : setPage('laboratory'), 'View test requests', () => setPage('laboratory')),
+      card('Report Generation', 'Review diagnostic reports linked to your patients.', FileCheck2, 'violet', reportableOrders.length, 'reports available', [
+        ['Read Test Results', 'Review recorded parameter values and reference range.', 'Clinical review'],
+        ['View Diagnostic Report', 'Open the investigation report from the lab worklist.', 'Report'],
+        ['Print Report Copy', 'Print an available diagnostic report.', 'Print'],
+      ], 'Review reports', () => setPage('laboratory'), 'Print latest report', () => reportToPrint ? printLabReport(reportToPrint) : notify('No saved report is available to print.', 'info')),
+    ],
+    'Lab Technician': [
+      card('Lab Booking', 'Review the bookings and appointments sent to the laboratory.', CalendarDays, 'purple', bookingCount, 'visible bookings', [
+        ['View Appointment', 'Open the scheduled investigation worklist.', 'Worklist'],
+        ['Verify Patient ID', 'Confirm the patient attached to the booking.', 'Patient check'],
+        ['Review Test Details & ID', 'Confirm the requested investigation code.', 'Test check'],
+      ], 'Open lab bookings', () => setPage('laboratory')),
+      card('Report Generation', 'Capture results, format the diagnostic report and print it.', FileBarChart2, 'violet', generatedCount, 'reports generated', [
+        ['Capture Results', 'Enter measured parameter values for the test.', `${pendingResults.length} to capture`],
+        ['Enter Reference Range', 'Record the test reference range and technician ID.', 'Required fields'],
+        ['Format Diagnostic Report', 'Save a Report ID and generated date.', 'Save report'],
+        ['Store & Print Report', 'Persist the report and open a printable copy.', `${reportableOrders.length} available`],
+      ], 'Capture test results', () => resultToCapture ? openLabResult(resultToCapture) : setPage('laboratory'), 'Print latest report', () => reportToPrint ? printLabReport(reportToPrint) : notify('No saved diagnostic report is available to print.', 'info')),
+    ],
+    'Dispensary Staff': [
+      card('Order Medicine', 'Check drug availability, update inventory and manage order status.', Pill, 'orange', pendingPrescriptions.length, 'pending prescriptions', [
+        ['Check Drug Availability', 'Compare each order quantity with dispensary stock.', `${lowStock.length} low-stock items`],
+        ['Update Inventory Stock', 'Edit stock, batch, expiry and reorder details.', 'Inventory'],
+        ['Cancel Order', 'Cancel a pending order before it is issued.', 'Pending only'],
+      ], 'Open medicine orders', () => setPage('dispensary'), 'Update inventory stock', openDispensaryInventory),
+    ],
+    'Store Manager': [
+      card('Order Medicine', 'Monitor drug availability and refill requests from dispensary.', Package, 'green', openRequisitions.length, 'open stock requests', [
+        ['Check Drug Availability', 'Compare requested quantity with central stock.', 'Availability'],
+        ['Update Inventory Stock', 'Receive and maintain central store quantities.', 'Stock update'],
+        ['Issue Refill', 'Fulfil requests and transfer stock to dispensary.', 'Stock transfer'],
+      ], 'Review order requests', () => setPage('store'), 'View central inventory', openStoreInventory),
+    ],
+    'Billing Clerk': [
+      card('Billing & Payment', 'Generate, verify and settle patient invoices.', CreditCard, 'green', pendingBills.length, 'outstanding bills', [
+        ['Generate Bill', 'Discharge workflow creates an invoice automatically.', 'On discharge'],
+        ['Fetch & Verify Bill', 'Confirm Bill ID, Patient ID and due amount.', 'Bill lookup'],
+        ['Authenticate Payment', 'Record payment mode and simulated authorization.', 'Payment'],
+        ['Generate Receipt', 'Issue a receipt record after successful payment.', `${ownReceipts.length} receipts`],
+      ], 'Open billing & payment', () => setPage('billing')),
+    ],
+    Patient: [
+      card('Lab Booking', 'View the scheduled bookings linked to your Patient ID.', CalendarDays, 'purple', bookingCount, 'my bookings', [
+        ['View Scheduled Booking Info', 'Check test name, booking date and current status.', 'Personal record'],
+        ['View Appointment', 'Open your investigation list.', 'View only'],
+      ], 'View my bookings', () => setPage('laboratory')),
+      card('Report Generation', 'Read and print diagnostic reports released to your account.', FileCheck2, 'violet', reportableOrders.length, 'reports available', [
+        ['View Diagnostic Report', 'Open your saved lab result and report status.', 'Personal record'],
+        ['Store & Print Report', 'Print a report available for your Patient ID.', 'Print'],
+      ], 'View my reports', () => setPage('laboratory'), 'Print latest report', () => reportToPrint ? printLabReport(reportToPrint) : notify('No released diagnostic report is available to print.', 'info')),
+      card('Billing & Payment', 'Fetch your invoice, review the due amount and view receipts.', Wallet, 'green', pendingBills.length, 'bills due', [
+        ['Fetch & Verify Bill', 'Check your Bill ID and outstanding amount.', 'Personal record'],
+        ['Process Payment', 'Record a simulated payment using the available methods.', 'Demo payment'],
+        ['Generate Receipt', 'View the receipt after payment is recorded.', `${ownReceipts.length} receipts`],
+      ], 'Open my billing', () => setPage('billing')),
+    ],
+  };
+  const cards = cardsByRole[role] || [];
+  const roleLabel = rolePortalByRole[role]?.label || role;
+  if (!cards.length) return null;
+  return <section className="structured-workflows" aria-label={`${roleLabel} structured workflows`}>
+    <div className="structured-workflows-heading">
+      <div><span className="eyebrow">FUNCTIONAL MAP · STRUCTURED CHART</span><h3>{role === 'Admin' ? 'System workflow overview' : `${roleLabel} workflow`}</h3><p>Dashboard actions follow the processes and sub-processes in your MediLab & Drug Store System structured chart.</p></div>
+      <span className="workflow-role-chip"><ShieldCheck size={14}/>{roleLabel}</span>
+    </div>
+    <div className="structured-workflow-grid">
+      {cards.map((workflow) => {
+        const Icon = workflow.icon;
+        return <article className={`structured-workflow-card workflow-${workflow.tone}`} key={workflow.title}>
+          <div className="structured-workflow-card-top"><span className="structured-workflow-icon"><Icon size={19}/></span><div className="structured-workflow-title"><h4>{workflow.title}</h4><p>{workflow.description}</p></div><div className="structured-workflow-count"><strong>{workflow.count}</strong><small>{workflow.countLabel}</small></div></div>
+          <ol className="structured-workflow-steps">{workflow.steps.map(([label, detail, state], index) => <li key={label}><span className="structured-step-number">{String(index + 1).padStart(2, '0')}</span><span className="structured-step-copy"><strong>{label}</strong><small>{detail}</small></span><span className="structured-step-state">{state}</span></li>)}</ol>
+          <div className="structured-workflow-actions"><button className="button button-primary" onClick={workflow.primaryAction}><ArrowRight size={14}/>{workflow.primaryLabel}</button>{workflow.secondaryLabel && <button className="button button-outline" onClick={workflow.secondaryAction}>{workflow.secondaryLabel}</button>}</div>
+        </article>;
+      })}
+    </div>
+    {role === 'Patient' && !patientId && <div className="info-note warning-note"><span><AlertCircle size={16}/></span><p><strong>Patient account not linked</strong> Ask the registration team to link this login to your Patient ID before using bookings, reports or billing.</p></div>}
+  </section>;
 }
 
 function StatCard({ label, value, note, icon: Icon, trend, tone, onClick, compact }) {
@@ -879,7 +1201,7 @@ function PatientsPage({ db, role, doctorId, searchMatches, openNewPatient, openC
   </>;
 }
 
-function LaboratoryPage({ db, role, searchMatches, labFilter, setLabFilter, openLabResult, openBooking, mutate, notify, addActivity }) {
+function LaboratoryPage({ db, role, searchMatches, labFilter, setLabFilter, openLabResult, printLabReport, openBooking, mutate, notify, addActivity }) {
   const orders = db.labOrders.filter((o) => (labFilter === 'All' || o.status === labFilter) && (() => { const p = db.patients.find((x) => x.id === o.patientId); const t = db.tests.find((x) => x.id === o.testId); const d = db.doctors.find((x) => x.id === o.doctorId); return searchMatches(o.id, p?.name, p?.id, t?.name, t?.category, d?.name, o.status); })());
   const setOrderStatus = (order, status) => {
     mutate((data) => { const target = data.labOrders.find((x) => x.id === order.id); if (target) target.status = status; if (status === 'Verified') addActivity(data, 'Lab report verified', `${db.patients.find((p) => p.id === order.patientId)?.name || order.patientId} · ${db.tests.find((t) => t.id === order.testId)?.name || 'Test'}`, 'lab'); });
@@ -887,25 +1209,36 @@ function LaboratoryPage({ db, role, searchMatches, labFilter, setLabFilter, open
   };
   return <>
     <div className="module-summary-grid"><MiniSummary label="Awaiting collection" value={db.labOrders.filter((o) => o.status === 'Pending').length} icon={Clock3} tone="amber"/><MiniSummary label="In progress" value={db.labOrders.filter((o) => o.status === 'In Progress').length} icon={Activity} tone="blue"/><MiniSummary label="Reported" value={db.labOrders.filter((o) => o.status === 'Reported').length} icon={FileCheck2} tone="purple"/><MiniSummary label="Verified today / total" value={db.labOrders.filter((o) => o.status === 'Verified').length} icon={BadgeCheck} tone="green"/></div>
-    <div className="panel full-panel"><div className="table-panel-heading"><div><h3>Investigation worklist</h3><p>Accession, processing, result entry and verification</p></div><div className="table-heading-right"><span className="live-pulse"><i/> Workflow active</span>{['Admin', 'Registration', 'Lab Technician'].includes(role) && <button className="button button-primary" onClick={openBooking}><Plus size={15}/> Book test</button>}</div></div><div className="filter-toolbar compact-toolbar"><div className="filter-tabs">{['All', 'Pending', 'In Progress', 'Reported', 'Verified'].map((s) => <button key={s} className={labFilter === s ? 'selected' : ''} onClick={() => setLabFilter(s)}>{s}<span>{s === 'All' ? db.labOrders.length : db.labOrders.filter((o) => o.status === s).length}</span></button>)}</div></div><div className="table-wrap"><table className="data-table"><thead><tr><th>Accession / Patient</th><th>Investigation</th><th>Requested by</th><th>Date</th><th>Result / report</th><th>Status</th><th>Workflow</th></tr></thead><tbody>{orders.map((o) => { const p = db.patients.find((x) => x.id === o.patientId); const t = db.tests.find((x) => x.id === o.testId); const d = db.doctors.find((x) => x.id === o.doctorId); return <tr key={o.id}><td><span className="cell-primary">{o.id}</span><small className="cell-secondary">{p?.name || o.patientId}</small></td><td><span className="cell-primary">{t?.name || 'Unknown test'}</span><small className="cell-secondary"><span className="category-pill">{t?.code || o.testId}</span> · {t?.category || 'Diagnostics'}{t?.turnaround ? ` · ${t.turnaround}` : ''}</small></td><td>{d?.name || '—'}</td><td>{humanDate(o.ordered)}</td><td>{o.result ? <button className="result-preview" onClick={() => role === 'Patient' ? notify(`Report ${o.reportId || o.id}: ${o.result}`, 'info') : openLabResult(o)}>{o.result.length > 42 ? `${o.result.slice(0, 42)}…` : o.result}<ArrowUpRight size={13}/></button> : <span className="muted-text">No result entered</span>}</td><td><StatusBadge>{o.status}</StatusBadge></td><td><div className="action-row">{role !== 'Patient' && o.status === 'Pending' && <button className="button button-xs button-outline" onClick={() => setOrderStatus(o, 'In Progress')}>Start</button>}{role !== 'Patient' && ['Pending', 'In Progress', 'Reported'].includes(o.status) && <button className="button button-xs button-primary" onClick={() => openLabResult(o)}>{o.status === 'Reported' ? 'Edit result' : 'Enter result'}</button>}{o.status === 'Reported' && role !== 'Doctor' && role !== 'Patient' && <button className="button button-xs button-soft" onClick={() => setOrderStatus(o, 'Verified')}><Check size={13}/> Verify</button>}{o.status === 'Verified' && <span className="verified-label"><CheckCircle2 size={14}/> Sent to doctor</span>}{role === 'Doctor' && o.status === 'Reported' && <button className="button button-xs button-soft" onClick={() => notify('Report is ready for clinical review.', 'info')}>Review</button>}</div></td></tr>; })}{orders.length === 0 && <tr><td colSpan="7"><EmptyState title="No investigations found" detail="Try another filter or search term."/></td></tr>}</tbody></table></div><div className="table-footer"><span>Showing <strong>{orders.length}</strong> investigation records</span><span className="table-footer-note"><span className="footer-status"/> Updated automatically when results are saved</span></div></div>
-    <section className="panel reference-panel"><div className="panel-heading"><div><h3>Investigation catalogue</h3><p>Available diagnostic services and indicative turnaround times</p></div><span className="count-chip">{db.tests.length} services</span></div><div className="test-catalogue-grid">{db.tests.map((t) => <div className="test-catalogue-card" key={t.id}><div className="test-catalogue-icon"><FlaskConical size={16}/></div><div><strong>{t.name}</strong><small>{t.category} <span>·</span> {t.turnaround}</small></div><span>{currency(t.price)}</span></div>)}</div><p className="medical-disclaimer">Catalogue prices and demo results are illustrative only, and are not intended for medical diagnosis.</p></section>
+    <div className="panel full-panel"><div className="table-panel-heading"><div><h3>Investigation worklist</h3><p>Accession, processing, result entry and verification</p></div><div className="table-heading-right"><span className="live-pulse"><i/> Workflow active</span>{['Admin', 'Registration', 'Lab Technician'].includes(role) && <button className="button button-primary" onClick={openBooking}><Plus size={15}/> Book test</button>}</div></div><div className="filter-toolbar compact-toolbar"><div className="filter-tabs">{['All', 'Pending', 'In Progress', 'Reported', 'Verified'].map((s) => <button key={s} className={labFilter === s ? 'selected' : ''} onClick={() => setLabFilter(s)}>{s}<span>{s === 'All' ? db.labOrders.length : db.labOrders.filter((o) => o.status === s).length}</span></button>)}</div></div><div className="table-wrap"><table className="data-table"><thead><tr><th>Accession / Patient</th><th>Investigation</th><th>Requested by</th><th>Date</th><th>Result / report</th><th>Status</th><th>Report copy</th><th>Workflow</th></tr></thead><tbody>{orders.map((o) => { const p = db.patients.find((x) => x.id === o.patientId); const t = db.tests.find((x) => x.id === o.testId); const d = db.doctors.find((x) => x.id === o.doctorId); return <tr key={o.id}><td><span className="cell-primary">{o.id}</span><small className="cell-secondary">{p?.name || o.patientId}</small></td><td><span className="cell-primary">{t?.name || 'Unknown test'}</span><small className="cell-secondary"><span className="category-pill">{t?.code || o.testId}</span> · {t?.category || 'Diagnostics'}{t?.turnaround ? ` · ${t.turnaround}` : ''}</small></td><td>{d?.name || '—'}</td><td>{humanDate(o.ordered)}</td><td>{o.result ? <button className="result-preview" onClick={() => role === 'Patient' ? notify(`Report ${o.reportId || o.id}: ${o.result}`, 'info') : openLabResult(o)}>{o.result.length > 42 ? `${o.result.slice(0, 42)}…` : o.result}<ArrowUpRight size={13}/></button> : <span className="muted-text">No result entered</span>}</td><td><StatusBadge>{o.status}</StatusBadge></td><td>{['Reported', 'Verified'].includes(o.status) && o.result ? <button className="button button-xs button-outline" onClick={() => printLabReport(o)}><Printer size={13}/> Print report</button> : <span className="muted-text">Not ready</span>}</td><td><div className="action-row">{role !== 'Patient' && o.status === 'Pending' && <button className="button button-xs button-outline" onClick={() => setOrderStatus(o, 'In Progress')}>Start</button>}{role !== 'Patient' && ['Pending', 'In Progress', 'Reported'].includes(o.status) && <button className="button button-xs button-primary" onClick={() => openLabResult(o)}>{o.status === 'Reported' ? 'Edit result' : 'Enter result'}</button>}{o.status === 'Reported' && role !== 'Doctor' && role !== 'Patient' && <button className="button button-xs button-soft" onClick={() => setOrderStatus(o, 'Verified')}><Check size={13}/> Verify</button>}{o.status === 'Verified' && <span className="verified-label"><CheckCircle2 size={14}/> Sent to doctor</span>}{role === 'Doctor' && o.status === 'Reported' && <button className="button button-xs button-soft" onClick={() => notify('Report is ready for clinical review.', 'info')}>Review</button>}</div></td></tr>; })}{orders.length === 0 && <tr><td colSpan="8"><EmptyState title="No investigations found" detail="Try another filter or search term."/></td></tr>}</tbody></table></div><div className="table-footer"><span>Showing <strong>{orders.length}</strong> investigation records</span><span className="table-footer-note"><span className="footer-status"/> Updated automatically when results are saved</span></div></div>
+    <section className="panel reference-panel"><div className="panel-heading"><div><h3>Investigation catalogue</h3><p>Available diagnostic services and indicative turnaround times</p></div><span className="count-chip">{db.tests.filter((t) => searchMatches(t.name, t.code, t.id, t.category, t.turnaround)).length} services</span></div><div className="test-catalogue-grid">{db.tests.filter((t) => searchMatches(t.name, t.code, t.id, t.category, t.turnaround)).map((t) => <div className="test-catalogue-card" key={t.id}><div className="test-catalogue-icon"><FlaskConical size={16}/></div><div><strong>{t.name}</strong><small>{t.category} <span>·</span> {t.turnaround}</small></div><span>{currency(t.price)}</span></div>)}</div><p className="medical-disclaimer">Catalogue prices and demo results are illustrative only, and are not intended for medical diagnosis.</p></section>
   </>;
 }
 
-function DispensaryPage({ db, role, searchMatches, issuePrescription, openMedicine, openNewMedicine, requestRefill, mutate, notify }) {
-  const [tab, setTab] = useState('Prescriptions');
+function DispensaryPage({ db, role, initialTab = 'Prescriptions', searchMatches, issuePrescription, openMedicine, openNewMedicine, requestRefill, mutate, notify }) {
+  const [tab, setTab] = useState(initialTab);
+  useEffect(() => setTab(initialTab), [initialTab]);
   const prescriptions = db.prescriptions.filter((r) => searchMatches(r.id, r.patientId, r.medicineName, db.patients.find((p) => p.id === r.patientId)?.name, r.status));
   const inventory = db.inventory.filter((m) => searchMatches(m.name, m.id, m.category, m.batch, m.location));
+  const cancelPendingOrder = (prescription) => {
+    if (prescription.status !== 'Pending') return;
+    if (!window.confirm(`Cancel medicine order ${prescription.id} for ${prescription.medicineName}?`)) return;
+    mutate((data) => {
+      const target = data.prescriptions.find((row) => row.id === prescription.id);
+      if (target?.status === 'Pending') target.status = 'Cancelled';
+    });
+    notify(`Medicine order ${prescription.id} cancelled.`);
+  };
   return <>
     <div className="module-summary-grid"><MiniSummary label="Pending prescriptions" value={db.prescriptions.filter((r) => r.status === 'Pending').length} icon={ClipboardCheck} tone="blue"/><MiniSummary label="Issued today / total" value={db.prescriptions.filter((r) => r.status === 'Issued').length} icon={CheckCircle2} tone="green"/><MiniSummary label="Items below minimum" value={db.inventory.filter((m) => m.stock <= m.minStock).length} icon={AlertCircle} tone="rose"/><MiniSummary label="Open refill requests" value={db.requisitions.filter((r) => r.status === 'Requested').length} icon={Truck} tone="amber"/></div>
     <div className="panel full-panel"><div className="table-panel-heading"><div><h3>Dispensary management</h3><p>Stock availability and prescription-linked dispensing</p></div><div className="heading-actions"><button className="button button-outline" onClick={() => setTab(tab === 'Prescriptions' ? 'Inventory' : 'Prescriptions')}><ListFilter size={15}/>{tab === 'Prescriptions' ? 'View inventory' : 'View prescriptions'}</button>{role !== 'Doctor' && <button className="button button-primary" onClick={openNewMedicine}><Plus size={16}/> Add medicine</button>}</div></div><div className="subtabs"><button className={tab === 'Prescriptions' ? 'active' : ''} onClick={() => setTab('Prescriptions')}><ClipboardCheck size={15}/> Prescriptions <span>{db.prescriptions.filter((r) => r.status === 'Pending').length}</span></button><button className={tab === 'Inventory' ? 'active' : ''} onClick={() => setTab('Inventory')}><Package size={15}/> Medicine inventory <span>{db.inventory.length}</span></button></div>
-      {tab === 'Prescriptions' ? <><div className="table-wrap"><table className="data-table"><thead><tr><th>Prescription / patient</th><th>Medicine</th><th>Directions</th><th>Quantity</th><th>Stock available</th><th>Status</th><th>Action</th></tr></thead><tbody>{prescriptions.map((r) => { const p = db.patients.find((x) => x.id === r.patientId); const med = db.inventory.find((m) => m.id === r.medicineId); return <tr key={r.id}><td><span className="cell-primary">{r.id}</span><small className="cell-secondary">{p?.name || r.patientId}</small></td><td><span className="cell-primary">{r.medicineName}</span><small className="cell-secondary">Medicine ID {r.medicineId} · Batch {r.batchNo || med?.batch || '—'} · {humanDate(r.created)} · {r.doctorId}</small></td><td className="directions-cell">{r.directions}</td><td><strong>{r.quantity}</strong></td><td><span className={med && med.stock >= r.quantity ? 'stock-enough' : 'stock-low'}>{med?.stock ?? 0} {med?.unit || ''}</span></td><td><StatusBadge>{r.status}</StatusBadge></td><td>{r.status === 'Pending' ? <button className="button button-xs button-primary" disabled={!med || med.stock < r.quantity} onClick={() => issuePrescription(r)}><ShoppingCart size={13}/> Issue medicine</button> : <span className="verified-label"><CheckCircle2 size={14}/> Issued</span>}</td></tr>; })}{prescriptions.length === 0 && <tr><td colSpan="7"><EmptyState title="No prescriptions match" detail="Prescriptions added by the doctor appear here."/></td></tr>}</tbody></table></div><div className="table-footer"><span>Prescription issue decrements dispensary stock and may trigger an automatic store requisition.</span></div></> : <><div className="table-wrap"><table className="data-table"><thead><tr><th>Medicine / SKU</th><th>Category / batch</th><th>On hand</th><th>Reorder level</th><th>Unit price</th><th>Expiry</th><th>Stock status</th><th>Action</th></tr></thead><tbody>{inventory.map((m) => <tr key={m.id}><td><span className="cell-primary">{m.name}</span><small className="cell-secondary">{m.id} · {m.location}</small></td><td>{m.category}<small className="cell-secondary">Batch {m.batch}</small></td><td><strong>{m.stock}</strong> <span className="muted-text">{m.unit}</span></td><td>{m.minStock} {m.unit}</td><td>{currency(m.price)}</td><td>{humanDate(m.expiry)}</td><td><StatusBadge>{m.stock <= m.minStock ? 'Pending' : 'Active'}</StatusBadge></td><td><div className="action-row"><button className="button button-xs button-outline" onClick={() => openMedicine(m)}>Edit</button>{m.stock <= m.minStock && <button className="button button-xs button-soft" onClick={() => requestRefill(m.id, Math.max(m.minStock * 2, 50))}>Refill</button>}</div></td></tr>)}</tbody></table></div><div className="table-footer"><span>Stock values update when medicines are issued or refills are received.</span></div></>}
+      {tab === 'Prescriptions' ? <><div className="table-wrap"><table className="data-table"><thead><tr><th>Prescription / patient</th><th>Medicine</th><th>Directions</th><th>Quantity</th><th>Stock available</th><th>Status</th><th>Action</th></tr></thead><tbody>{prescriptions.map((r) => { const p = db.patients.find((x) => x.id === r.patientId); const med = db.inventory.find((m) => m.id === r.medicineId); return <tr key={r.id}><td><span className="cell-primary">{r.id}</span><small className="cell-secondary">{p?.name || r.patientId}</small></td><td><span className="cell-primary">{r.medicineName}</span><small className="cell-secondary">Medicine ID {r.medicineId} · Batch {r.batchNo || med?.batch || '—'} · {humanDate(r.created)} · {r.doctorId}</small></td><td className="directions-cell">{r.directions}</td><td><strong>{r.quantity}</strong></td><td><span className={med && med.stock >= r.quantity ? 'stock-enough' : 'stock-low'}>{med?.stock ?? 0} {med?.unit || ''}</span></td><td><StatusBadge>{r.status}</StatusBadge></td><td>{r.status === 'Pending' ? <div className="action-row"><button className="button button-xs button-primary" disabled={!med || med.stock < r.quantity} onClick={() => issuePrescription(r)}><ShoppingCart size={13}/> Issue medicine</button><button className="button button-xs button-outline" onClick={() => cancelPendingOrder(r)}>Cancel order</button></div> : r.status === 'Cancelled' ? <StatusBadge>Cancelled</StatusBadge> : <span className="verified-label"><CheckCircle2 size={14}/> Issued</span>}</td></tr>; })}{prescriptions.length === 0 && <tr><td colSpan="7"><EmptyState title="No prescriptions match" detail="Prescriptions added by the doctor appear here."/></td></tr>}</tbody></table></div><div className="table-footer"><span>Prescription issue decrements dispensary stock and may trigger an automatic store requisition.</span></div></> : <><div className="table-wrap"><table className="data-table"><thead><tr><th>Medicine / SKU</th><th>Category / batch</th><th>On hand</th><th>Reorder level</th><th>Unit price</th><th>Expiry</th><th>Stock status</th><th>Action</th></tr></thead><tbody>{inventory.map((m) => <tr key={m.id}><td><span className="cell-primary">{m.name}</span><small className="cell-secondary">{m.id} · {m.location}</small></td><td>{m.category}<small className="cell-secondary">Batch {m.batch}</small></td><td><strong>{m.stock}</strong> <span className="muted-text">{m.unit}</span></td><td>{m.minStock} {m.unit}</td><td>{currency(m.price)}</td><td>{humanDate(m.expiry)}</td><td><StatusBadge>{m.stock <= m.minStock ? 'Pending' : 'Active'}</StatusBadge></td><td><div className="action-row"><button className="button button-xs button-outline" onClick={() => openMedicine(m)}>Edit</button>{m.stock <= m.minStock && <button className="button button-xs button-soft" onClick={() => requestRefill(m.id, Math.max(m.minStock * 2, 50))}>Refill</button>}</div></td></tr>)}</tbody></table></div><div className="table-footer"><span>Stock values update when medicines are issued or refills are received.</span></div></>}
     </div><div className="info-note warning-note"><span><AlertCircle size={16}/></span><p><strong>Prescription safety</strong> Only dispense against a valid prescription. The demo does not enforce controlled-drug rules, expiry locks, or pharmacist review.</p></div>
   </>;
 }
 
-function StorePage({ db, searchMatches, fulfillRequisition, mutate, notify, openCentralStock }) {
-  const [tab, setTab] = useState('Requests');
+function StorePage({ db, initialTab = 'Requests', searchMatches, fulfillRequisition, mutate, notify, openCentralStock }) {
+  const [tab, setTab] = useState(initialTab);
+  useEffect(() => setTab(initialTab), [initialTab]);
   const requests = db.requisitions.filter((r) => searchMatches(r.id, r.medicineName, r.status, r.requestedBy));
   const central = db.storeInventory.filter((m) => searchMatches(m.id, m.name, m.unit));
   return <>
@@ -937,17 +1270,32 @@ function BillingPage({ db, role, searchMatches, billFilter, setBillFilter, onPay
   </>;
 }
 
+function PersonalSchedulePanel({ db, role, currentUser }) {
+  if (role === 'Admin') return null;
+  // Admin's role-preview switch is visual only. Do not expose all schedules
+  // from the admin-loaded state while previewing a different workspace.
+  if (currentUser?.role !== role) {
+    return <section className="panel full-panel"><div className="panel-heading"><div><h3>My schedule</h3><p>Personal schedule information is shown only after signing in to the assigned account.</p></div><CalendarDays size={19}/></div><EmptyState title="Sign in to view a personal schedule" detail="Admin workspace previews do not load another user's private roster."/></section>;
+  }
+  if (role === 'Patient') {
+    const appointments = [...(db.labOrders || [])].sort((a, b) => String(a.ordered || '').localeCompare(String(b.ordered || '')));
+    return <section className="panel full-panel"><div className="table-panel-heading"><div><h3>My appointments</h3><p>Only laboratory and radiology bookings linked to your Patient ID</p></div><span className="count-chip">{appointments.length} bookings</span></div><div className="table-wrap"><table className="data-table"><thead><tr><th>Investigation</th><th>Booking date</th><th>Booking ID</th><th>Status</th></tr></thead><tbody>{appointments.map((order) => { const test = db.tests.find((row) => String(row.id) === String(order.testId)); return <tr key={order.id}><td><strong>{test?.name || order.testId}</strong></td><td>{humanDate(order.ordered)}</td><td><span className="mono-id">{order.id}</span></td><td><StatusBadge>{order.status}</StatusBadge></td></tr>; })}{appointments.length === 0 && <tr><td colSpan="4"><EmptyState title="No appointments found" detail="Your confirmed laboratory and radiology bookings will appear here."/></td></tr>}</tbody></table></div></section>;
+  }
+  const schedules = db.schedules || [];
+  return <section className="panel full-panel"><div className="table-panel-heading"><div><h3>My work schedule</h3><p>Only shifts assigned to your linked staff or doctor profile are shown</p></div><span className="count-chip">{schedules.length} shifts</span></div><div className="table-wrap"><table className="data-table"><thead><tr><th>Day</th><th>Shift hours</th><th>Department</th><th>Location</th><th>Status</th></tr></thead><tbody>{schedules.map((schedule) => <tr key={schedule.id}><td><strong>{schedule.day || '—'}</strong></td><td><span className="time-chip"><Clock3 size={13}/>{schedule.time || 'Not set'}</span></td><td>{schedule.department || '—'}</td><td>{schedule.location || '—'}</td><td><StatusBadge>{schedule.status || 'Scheduled'}</StatusBadge></td></tr>)}{schedules.length === 0 && <tr><td colSpan="5"><EmptyState title="No schedule assigned yet" detail="Your administrator has not assigned a shift to your account. Contact Admin if you think this is incorrect."/></td></tr>}</tbody></table></div></section>;
+}
+
 function SchedulesPage({ db, searchMatches, openNew }) {
   const [day, setDay] = useState('All days');
   const days = ['All days', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
   const schedules = db.schedules.filter((s) => (day === 'All days' || s.day === day) && searchMatches(s.name, s.role, s.department, s.day, s.location));
-  return <><div className="schedule-banner"><div className="schedule-banner-icon"><CalendarDays size={21}/></div><div><h3>Shared staff calendar</h3><p>Doctor availability and operational shifts are visible here and across role dashboards.</p></div><div className="schedule-date"><strong>{humanDate(todayISO())}</strong><span>Current workspace date</span></div></div><div className="panel full-panel"><div className="table-panel-heading"><div><h3>Staff & doctor schedules</h3><p>Filter the rota by weekday, department or staff member</p></div><button className="button button-primary" onClick={openNew}><Plus size={16}/> Add schedule</button></div><div className="filter-toolbar compact-toolbar"><div className="filter-tabs">{days.map((d) => <button key={d} className={day === d ? 'selected' : ''} onClick={() => setDay(d)}>{d}</button>)}</div></div><div className="table-wrap"><table className="data-table"><thead><tr><th>Staff member</th><th>Role</th><th>Department</th><th>Day</th><th>Shift hours</th><th>Location</th><th>Status</th></tr></thead><tbody>{schedules.map((s) => <tr key={s.id}><td><div className="person-cell"><Avatar name={s.name} size="sm"/><span><strong>{s.name}</strong><small>{s.id}</small></span></div></td><td>{s.role}</td><td>{s.department}</td><td>{s.day}</td><td><span className="time-chip"><Clock3 size={13}/>{s.time}</span></td><td>{s.location}</td><td><StatusBadge>{s.status}</StatusBadge></td></tr>)}{schedules.length === 0 && <tr><td colSpan="7"><EmptyState title="No schedule entries found" detail="Change the weekday or add a new schedule."/></td></tr>}</tbody></table></div><div className="table-footer"><span><strong>{schedules.length}</strong> rota entries shown</span><span className="table-footer-note">Availability should be confirmed before patient booking.</span></div></div><div className="schedule-coverage"><div><span className="coverage-icon doctors"><Stethoscope size={16}/></span><span><strong>{db.schedules.filter((s) => s.role === 'Doctor').length}</strong><small>Doctor shifts listed</small></span></div><div><span className="coverage-icon lab"><FlaskConical size={16}/></span><span><strong>{db.schedules.filter((s) => s.role === 'Lab Technician').length}</strong><small>Lab shifts listed</small></span></div><div><span className="coverage-icon pharmacy"><Pill size={16}/></span><span><strong>{db.schedules.filter((s) => s.role === 'Dispensary Staff').length}</strong><small>Dispensary shifts listed</small></span></div><div><span className="coverage-icon admin"><UserCog size={16}/></span><span><strong>{db.schedules.length}</strong><small>Total schedule entries</small></span></div></div></>;
+  return <><div className="schedule-banner"><div className="schedule-banner-icon"><CalendarDays size={21}/></div><div><h3>Admin schedule roster</h3><p>Only Admin can view the complete staff rota. Each staff member sees only their own assigned shifts on their dashboard.</p></div><div className="schedule-date"><strong>{humanDate(todayISO())}</strong><span>Current workspace date</span></div></div><div className="panel full-panel"><div className="table-panel-heading"><div><h3>Staff & doctor schedules</h3><p>Filter the rota by weekday, department or staff member</p></div><button className="button button-primary" onClick={openNew}><Plus size={16}/> Add schedule</button></div><div className="filter-toolbar compact-toolbar"><div className="filter-tabs">{days.map((d) => <button key={d} className={day === d ? 'selected' : ''} onClick={() => setDay(d)}>{d}</button>)}</div></div><div className="table-wrap"><table className="data-table"><thead><tr><th>Staff member</th><th>Role</th><th>Department</th><th>Day</th><th>Shift hours</th><th>Location</th><th>Status</th></tr></thead><tbody>{schedules.map((s) => <tr key={s.id}><td><div className="person-cell"><Avatar name={s.name} size="sm"/><span><strong>{s.name}</strong><small>{s.id}</small></span></div></td><td>{s.role}</td><td>{s.department}</td><td>{s.day}</td><td><span className="time-chip"><Clock3 size={13}/>{s.time}</span></td><td>{s.location}</td><td><StatusBadge>{s.status}</StatusBadge></td></tr>)}{schedules.length === 0 && <tr><td colSpan="7"><EmptyState title="No schedule entries found" detail="Change the weekday or add a new schedule."/></td></tr>}</tbody></table></div><div className="table-footer"><span><strong>{schedules.length}</strong> rota entries shown</span><span className="table-footer-note">Availability should be confirmed before patient booking.</span></div></div><div className="schedule-coverage"><div><span className="coverage-icon doctors"><Stethoscope size={16}/></span><span><strong>{db.schedules.filter((s) => s.role === 'Doctor').length}</strong><small>Doctor shifts listed</small></span></div><div><span className="coverage-icon lab"><FlaskConical size={16}/></span><span><strong>{db.schedules.filter((s) => s.role === 'Lab Technician').length}</strong><small>Lab shifts listed</small></span></div><div><span className="coverage-icon pharmacy"><Pill size={16}/></span><span><strong>{db.schedules.filter((s) => s.role === 'Dispensary Staff').length}</strong><small>Dispensary shifts listed</small></span></div><div><span className="coverage-icon admin"><UserCog size={16}/></span><span><strong>{db.schedules.length}</strong><small>Total schedule entries</small></span></div></div></>;
 }
 
-function AdministrationPage({ db, users, usersLoading, currentUser, openStaff, openAccount, openDepartment, openSettings, updateAccountStatus, deleteAccount }) {
+function AdministrationPage({ db, users, usersLoading, currentUser, openStaff, openAccount, openDepartment, openSettings, updateAccountStatus, resetAccountPassword, deleteAccount }) {
   return <><div className="admin-overview"><div className="admin-welcome"><div className="admin-welcome-icon"><Settings2 size={22}/></div><div><span className="eyebrow">SYSTEM CONTROL CENTRE</span><h2>Administration & configuration</h2><p>Manage team access, service departments, billing rules and shared operational settings.</p></div></div><div className="admin-metrics"><div><strong>{users.length || db.staff.length}</strong><span>Login accounts</span></div><div><strong>{db.departments.length}</strong><span>Departments</span></div><div><strong>{roles.length}</strong><span>Access roles</span></div></div></div>
     <div className="admin-card-grid"><section className="panel admin-card"><div className="admin-card-icon blue"><Users size={18}/></div><div className="admin-card-copy"><h3>Staff & access roles</h3><p>Create and deactivate login accounts; assign a specific role and department. Patient logins are linked to one Patient ID.</p></div><div className="admin-card-foot"><span>{users.filter((u) => u.status === 'Active').length} active logins</span><div className="action-row"><button className="button button-outline" onClick={openStaff}>Add profile</button><button className="button button-primary" onClick={openAccount}>Create login <Plus size={14}/></button></div></div></section><section className="panel admin-card"><div className="admin-card-icon purple"><Hospital size={18}/></div><div className="admin-card-copy"><h3>Departments</h3><p>Maintain clinical units and department-level ownership.</p></div><div className="admin-card-foot"><span>{db.departments.length} departments configured</span><button className="button button-outline" onClick={openDepartment}>Add department <Plus size={14}/></button></div></section><section className="panel admin-card"><div className="admin-card-icon green"><Wallet size={18}/></div><div className="admin-card-copy"><h3>Billing rules</h3><p>Set global tax and discount defaults used for new discharge bills.</p></div><div className="admin-card-foot"><span>Tax {db.config.taxPercent}% · Discount {db.config.discountPercent}%</span><button className="button button-outline" onClick={openSettings}>Configure <Settings2 size={14}/></button></div></section><section className="panel admin-card"><div className="admin-card-icon amber"><CalendarDays size={18}/></div><div className="admin-card-copy"><h3>Staff schedules</h3><p>Shared rota for doctors, lab technicians and dispensary staff.</p></div><div className="admin-card-foot"><span>{db.schedules.length} schedule entries</span><span className="role-label">Open Schedules from navigation</span></div></section></div>
-    <div className="admin-split"><section className="panel full-panel"><div className="table-panel-heading"><div><h3>Login accounts</h3><p>Active state controls whether this account can sign in. Temporary credentials are shown once only.</p></div><button className="text-button" onClick={openAccount}>Create login <ArrowRight size={14}/></button></div><div className="table-wrap"><table className="data-table"><thead><tr><th>User / account</th><th>Login email</th><th>Role</th><th>Linked record</th><th>Status</th><th>Action</th></tr></thead><tbody>{usersLoading && <tr><td colSpan="6">Loading login accounts…</td></tr>}{!usersLoading && users.map((u) => <tr key={u.id}><td><div className="person-cell"><Avatar name={u.name} size="sm"/><span><strong>{u.name}</strong><small>{u.id}</small></span></div></td><td>{u.email}<small className="cell-secondary">{u.forcePasswordChange ? 'Must change password at first login' : 'Password configured'}</small></td><td><span className="role-label">{rolePortalByRole[u.role]?.label || u.role}</span></td><td>{u.patientId ? `Patient · ${u.patientId}` : u.doctorId ? `Doctor · ${u.doctorId}` : u.staffId ? `Staff · ${u.staffId}` : '—'}</td><td><StatusBadge>{u.status}</StatusBadge></td><td><div className="action-row"><button className="button button-xs button-outline" disabled={u.id === currentUser?.id} onClick={() => updateAccountStatus(u, u.status === 'Active' ? 'Inactive' : 'Active')}>{u.status === 'Active' ? 'Deactivate' : 'Activate'}</button><button className="button button-xs button-soft" disabled={u.id === currentUser?.id} onClick={() => deleteAccount(u)}>Delete</button></div></td></tr>)}{!usersLoading && users.length === 0 && <tr><td colSpan="6"><EmptyState title="No accounts found" detail="Create a login account to grant a staff member or patient access."/></td></tr>}</tbody></table></div></section><section className="panel department-panel"><div className="panel-heading"><div><h3>Clinical departments</h3><p>Service units and points of care</p></div><button className="icon-button subtle" onClick={openDepartment}><Plus size={17}/></button></div><div className="department-list">{db.departments.map((d, i) => <div className="department-item" key={d.id}><span className={`department-icon dept-${i % 4}`}><Hospital size={16}/></span><span><strong>{d.name}</strong><small>{d.head}</small><small>{d.floor}</small></span><span className="department-code">{d.id}</span></div>)}</div></section></div>
+    <div className="admin-split"><section className="panel full-panel"><div className="table-panel-heading"><div><h3>Login accounts</h3><p>Active state controls whether this account can sign in. Temporary credentials are shown once only.</p></div><button className="text-button" onClick={openAccount}>Create login <ArrowRight size={14}/></button></div><div className="table-wrap"><table className="data-table"><thead><tr><th>User / account</th><th>Login email</th><th>Role</th><th>Linked record</th><th>Status</th><th>Action</th></tr></thead><tbody>{usersLoading && <tr><td colSpan="6">Loading login accounts…</td></tr>}{!usersLoading && users.map((u) => <tr key={u.id}><td><div className="person-cell"><Avatar name={u.name} size="sm"/><span><strong>{u.name}</strong><small>{u.id}</small></span></div></td><td>{u.email}<small className="cell-secondary">{u.forcePasswordChange ? 'Must change password at first login' : 'Password configured'}</small></td><td><span className="role-label">{rolePortalByRole[u.role]?.label || u.role}</span></td><td>{u.patientId ? `Patient · ${u.patientId}` : u.doctorId ? `Doctor · ${u.doctorId}` : u.staffId ? `Staff · ${u.staffId}` : '—'}</td><td><StatusBadge>{u.status}</StatusBadge></td><td><div className="action-row"><button className="button button-xs button-outline" disabled={u.id === currentUser?.id} onClick={() => updateAccountStatus(u, u.status === 'Active' ? 'Inactive' : 'Active')}>{u.status === 'Active' ? 'Deactivate' : 'Activate'}</button><button className="button button-xs button-outline" disabled={u.id === currentUser?.id || u.status !== 'Active'} onClick={() => resetAccountPassword(u)}>Reset password</button><button className="button button-xs button-soft" disabled={u.id === currentUser?.id} onClick={() => deleteAccount(u)}>Delete</button></div></td></tr>)}{!usersLoading && users.length === 0 && <tr><td colSpan="6"><EmptyState title="No accounts found" detail="Create a login account to grant a staff member or patient access."/></td></tr>}</tbody></table></div></section><section className="panel department-panel"><div className="panel-heading"><div><h3>Clinical departments</h3><p>Service units and points of care</p></div><button className="icon-button subtle" onClick={openDepartment}><Plus size={17}/></button></div><div className="department-list">{db.departments.map((d, i) => <div className="department-item" key={d.id}><span className={`department-icon dept-${i % 4}`}><Hospital size={16}/></span><span><strong>{d.name}</strong><small>{d.head}</small><small>{d.floor}</small></span><span className="department-code">{d.id}</span></div>)}</div></section></div>
     <div className="info-note warning-note"><span><AlertCircle size={16}/></span><p><strong>Account lifecycle</strong> Deactivating an account blocks future sign-ins and revokes sessions. Deleting a user removes the login and deactivates its linked staff profile. Deleting is not available for the account currently signed in.</p></div>
   </>;
 }
@@ -957,14 +1305,15 @@ function MiniSummary({ label, value, icon: Icon, tone, sub }) {
 }
 function EmptyState({ title, detail }) { return <div className="empty-state"><div className="empty-state-icon"><FileCheck2 size={19}/></div><strong>{title}</strong><p>{detail}</p></div>; }
 
-function AppModal({ modal, db, currentUser, onClose, onSubmit }) {
+function AppModal({ modal, db, users = [], currentUser, onClose, onSubmit }) {
   const item = modal.item;
   const [checkedTests, setCheckedTests] = useState([]);
+  const [accountRole, setAccountRole] = useState('');
   const patient = item && modal.type === 'clinical' ? item : null;
   const labOrder = item && modal.type === 'labResult' ? item : null;
   const isMedicineEdit = modal.type === 'medicine' && !!item;
   const titleMap = { patient: 'Register a patient', clinical: `Clinical case · ${item?.name || ''}`, labResult: `Investigation report · ${item?.id || ''}`, medicine: isMedicineEdit ? 'Edit medicine record' : 'Add medicine to inventory', staff: 'Create staff profile', account: 'Create secure login account', department: 'Add clinical department', schedule: 'Add schedule entry', settings: 'Billing configuration', centralStock: 'Receive central stock', payment: `Pay invoice · ${item?.id || ''}`, labBooking: 'Book laboratory / radiology test' };
-  const subtitleMap = { patient: 'Create a unique patient record and optionally request initial investigations.', clinical: 'Update the case summary, order a test or write a medicine prescription.', labResult: 'Enter parameter values, reference range and technician details for doctor review and verification.', medicine: 'Maintain stock quantity, reorder level, batch and pricing details.', staff: 'Create a staff directory profile without login credentials.', account: 'Creates a server-verified account, hashes its password, assigns a role and links a staff or patient record. Minimum password length: 8 characters.', department: 'Add a clinical unit to the registration and administration lists.', schedule: 'Add a doctor or staff shift to the shared schedule.', settings: 'Defaults apply to bills generated after this configuration is saved.', centralStock: 'Record a delivery or purchase received into the central store.', payment: 'Enter a payment amount and choose a supported demo payment method. No real bank or payment gateway is contacted.', labBooking: 'Select Patient ID, Test Code / Test Name, Booking Date and referring doctor.' };
+  const subtitleMap = { patient: 'Create a unique patient record and optionally request initial investigations.', clinical: 'Update the case summary, order a test or write a medicine prescription.', labResult: 'Enter parameter values, reference range and technician details for doctor review and verification.', medicine: 'Maintain stock quantity, reorder level, batch and pricing details.', staff: 'Create a staff directory profile without login credentials.', account: 'Creates a server-verified account, hashes its password, assigns a role and links a staff or patient record. Minimum password length: 8 characters.', department: 'Add a clinical unit to the registration and administration lists.', schedule: 'Assign a shift to one active staff or doctor login. Only Admin sees the full roster; the assigned user sees their own shift.', settings: 'Defaults apply to bills generated after this configuration is saved.', centralStock: 'Record a delivery or purchase received into the central store.', payment: 'Enter a payment amount and choose a supported demo payment method. No real bank or payment gateway is contacted.', labBooking: 'Select Patient ID, Test Code / Test Name, Booking Date and referring doctor.' };
   return <Modal title={titleMap[modal.type]} subtitle={subtitleMap[modal.type]} onClose={onClose} wide={['patient', 'clinical', 'labResult', 'medicine'].includes(modal.type)}>
     <form className="modal-form" noValidate={modal.type === 'account'} onSubmit={onSubmit}>
       {modal.type === 'patient' && <>
@@ -976,9 +1325,9 @@ function AppModal({ modal, db, currentUser, onClose, onSubmit }) {
       {modal.type === 'labResult' && <><div className="modal-patient-banner"><div className="queue-icon"><FlaskConical size={19}/></div><div><strong>{db.tests.find((t) => t.id === labOrder?.testId)?.name || 'Investigation'}</strong><span>{db.patients.find((p) => p.id === labOrder?.patientId)?.name || labOrder?.patientId} · Patient ID {labOrder?.patientId}</span><span>Requested {humanDate(labOrder?.ordered)} · {db.doctors.find((d) => d.id === labOrder?.doctorId)?.name || 'Doctor'}</span></div><StatusBadge>{labOrder?.status}</StatusBadge></div><div className="form-grid two-col"><Field label="Report ID"><input value={labOrder?.reportId || 'Generated when saved'} readOnly/></Field><Field label="Technician ID *"><select name="technicianId" required defaultValue={labOrder?.technicianId || currentUser?.staffId || ''}><option value="">Select laboratory technician</option>{db.staff.filter((staff) => staff.role === 'Lab Technician' && staff.status !== 'Inactive').map((staff) => <option key={staff.id} value={staff.id}>{staff.id} · {staff.name}</option>)}</select></Field><Field label="Reference Range"><input name="referenceRange" defaultValue={labOrder?.referenceRange || ''} placeholder="e.g. 70–100 mg/dL"/></Field><Field label="Generated Date"><input value={todayISO()} readOnly/></Field></div><Field label="Parameter Values / Result *"><textarea name="parameterValues" rows="5" defaultValue={labOrder?.parameterValues || labOrder?.result || ''} required placeholder="Enter measured parameter values and observations…"/></Field><Field label="Technician notes / interpretation"><textarea name="notes" rows="3" defaultValue={labOrder?.notes || ''} placeholder="Sample quality, method or notes for reviewer…"/></Field><p className="form-footnote"><AlertCircle size={14}/> Saving creates a Diagnostic Lab Report with a Report ID and generated date, then submits it as “Reported”. A separate verification step is required before completion.</p></>}
       {modal.type === 'medicine' && <><div className="form-grid two-col"><Field label="Medicine name *"><input name="name" required defaultValue={item?.name || ''} placeholder="e.g. Paracetamol 500 mg"/></Field><Field label="Category *"><input name="category" required defaultValue={item?.category || ''} placeholder="e.g. Analgesic"/></Field><Field label="Batch number"><input name="batch" defaultValue={item?.batch || ''} placeholder="Batch / lot"/></Field><Field label="Expiry date *"><input type="date" name="expiry" required defaultValue={item?.expiry || ''}/></Field><Field label="Current stock *"><input type="number" name="stock" required min="0" defaultValue={item?.stock ?? 0}/></Field><Field label="Minimum stock *"><input type="number" name="minStock" required min="0" defaultValue={item?.minStock ?? 20}/></Field><Field label="Unit *"><select name="unit" defaultValue={item?.unit || 'tablets'}><option>tablets</option><option>capsules</option><option>bottles</option><option>strips</option><option>vials</option><option>units</option></select></Field><Field label="Unit price (₹) *"><input name="price" type="number" min="0" step="0.01" required defaultValue={item?.price ?? 0}/></Field><Field label="Storage location"><input name="location" defaultValue={item?.location || ''} placeholder="e.g. Shelf A1"/></Field></div><p className="form-footnote"><Package size={14}/> Current stock is for dispensary inventory. New medicine SKUs are added to the central store catalogue with zero on-hand units.</p></>}
       {modal.type === 'staff' && <div className="form-grid two-col"><Field label="Full name *"><input name="name" required placeholder="Staff member name"/></Field><Field label="Email address *"><input name="email" type="email" required placeholder="staff@medilab.demo"/></Field><Field label="Workspace role *"><select name="role" required defaultValue="Registration">{roles.filter((r) => !['Admin', 'Patient'].includes(r)).map((r) => <option key={r} value={r}>{rolePortalByRole[r]?.label || r}</option>)}</select></Field><Field label="Department *"><select name="department" required defaultValue="Front desk">{['Front desk', 'General Medicine', 'Radiology', 'Pathology', 'Dispensary', 'Central Store', 'Finance', 'Administration', ...db.departments.map((d) => d.name)].filter((v, i, a) => a.indexOf(v) === i).map((d) => <option key={d}>{d}</option>)}</select></Field><div className="span-two role-note"><ShieldCheck size={15}/><span>This creates a staff directory profile only. Use “Create login” to create a password-protected account with server-enforced permissions.</span></div></div>}
-      {modal.type === 'account' && <><div className="settings-callout"><div className="settings-callout-icon"><ShieldCheck size={18}/></div><div><strong>Staff / patient login account</strong><p>Blank temporary password is auto-generated and must be changed at first login. Passwords are stored as bcrypt hashes.</p></div></div><div className="form-grid two-col"><Field label="Full Name *"><input name="name" required maxLength="180" placeholder="Priya Sharma" autoComplete="name"/></Field><Field label="Work Email *"><input name="email" type="email" required maxLength="254" placeholder="priya@mldis.health" autoComplete="email"/></Field><Field label="Contact No *"><input name="contactNo" required maxLength="40" placeholder="+91 98xxx xxxxx"/></Field><Field label="Temporary Password"><input name="password" type="password" minLength="8" maxLength="128" autoComplete="new-password" placeholder="Leave blank to auto-generate"/><span className="field-hint">Minimum 8 characters when entered.</span></Field><Field label="Role *"><select name="role" required defaultValue=""><option value="">Please select a Role</option>{roles.filter((r) => r !== 'Patient').map((r) => <option key={r} value={r}>{rolePortalByRole[r]?.label || r}</option>)}<option value="Patient">Patient</option></select></Field><Field label="Department * (staff only)"><select name="department" defaultValue=""><option value="">Please select a Department</option>{['Front desk', 'General Medicine', 'Radiology', 'Pathology', 'Laboratory', 'Dispensary', 'Central Store', 'Finance', 'Administration', ...db.departments.map((d) => d.name)].filter((v, i, a) => a.indexOf(v) === i).map((d) => <option key={d}>{d}</option>)}</select></Field><Field label="Link Patient ID (Patient role only)"><select name="patientId" defaultValue=""><option value="">Select a patient record</option>{db.patients.map((p) => <option value={p.id} key={p.id}>{p.id} · {p.name}</option>)}</select></Field><Field label="Link existing staff profile (optional)"><select name="staffId" defaultValue=""><option value="">Create a new linked profile</option>{db.staff.map((s) => <option value={s.id} key={s.id}>{s.name} · {s.id}</option>)}</select></Field><Field label="Link Doctor profile (required for Doctor role)"><select name="doctorId" defaultValue=""><option value="">Select a Doctor profile</option>{db.doctors.map((doctor) => <option value={doctor.id} key={doctor.id}>{doctor.name} · {doctor.id} · {doctor.department}</option>)}</select></Field><Field label="Account active"><label className="toggle-field"><input type="checkbox" name="status" defaultChecked/><span>Active account (untick to block login)</span></label></Field></div></>}
+      {modal.type === 'account' && <><div className="settings-callout"><div className="settings-callout-icon"><ShieldCheck size={18}/></div><div><strong>Staff / patient login account</strong><p>Blank temporary password is auto-generated and must be changed at first login. Passwords are stored as bcrypt hashes.</p></div></div><div className="form-grid two-col"><Field label="Full Name *"><input name="name" required maxLength="180" placeholder="Priya Sharma" autoComplete="name" aria-describedby="account-name-hint"/><span className="field-hint" id="account-name-hint">Enter the person's full name. Letters, spaces, hyphens and apostrophes are allowed.</span></Field><Field label="Work Email *"><input name="email" type="email" required maxLength="254" placeholder="priya@mldis.health" autoComplete="email"/></Field><Field label="Contact No *"><input name="contactNo" type="tel" inputMode="numeric" autoComplete="tel-national" required minLength="10" maxLength="10" pattern="[0-9]{10}" title="Enter exactly 10 digits. Do not include +91, spaces or symbols." placeholder="9876543210"/><span className="field-hint">Enter exactly 10 digits. Do not enter +91, spaces or symbols.</span></Field><Field label="Temporary Password"><input name="password" type="password" minLength="8" maxLength="128" autoComplete="new-password" placeholder="Leave blank to auto-generate"/><span className="field-hint">Leave blank to generate a temporary password, or enter 8-128 characters.</span></Field><Field label="Role *"><select name="role" required defaultValue="" onChange={(event) => setAccountRole(event.currentTarget.value)}><option value="">Please select a Role</option>{roles.filter((r) => r !== 'Patient').map((r) => <option key={r} value={r}>{rolePortalByRole[r]?.label || r}</option>)}<option value="Patient">Patient</option></select></Field><Field label={accountRole === 'Patient' ? 'Department (not required for patients)' : 'Department * (staff only)'}><select name="department" required={accountRole !== 'Patient'} disabled={accountRole === 'Patient'} defaultValue=""><option value="">Please select a Department</option>{['Front desk', 'General Medicine', 'Radiology', 'Pathology', 'Laboratory', 'Dispensary', 'Central Store', 'Finance', 'Administration', ...db.departments.map((d) => d.name)].filter((v, i, a) => a.indexOf(v) === i).map((d) => <option key={d}>{d}</option>)}</select></Field><Field label="Link Patient ID (Patient role only)"><select name="patientId" required={accountRole === 'Patient'} disabled={accountRole !== 'Patient'} defaultValue=""><option value="">Select a patient record</option>{db.patients.map((p) => <option value={p.id} key={p.id}>{p.id} · {p.name}</option>)}</select></Field><Field label="Link existing staff profile (optional)"><select name="staffId" disabled={accountRole === 'Patient'} defaultValue=""><option value="">Create a new linked profile</option>{db.staff.map((s) => <option value={s.id} key={s.id}>{s.name} · {s.id}</option>)}</select></Field><Field label="Link Doctor profile (required for Doctor role)"><select name="doctorId" required={accountRole === 'Doctor'} disabled={accountRole !== 'Doctor'} defaultValue=""><option value="">Select a Doctor profile</option>{db.doctors.map((doctor) => <option value={doctor.id} key={doctor.id}>{doctor.name} · {doctor.id} · {doctor.department}</option>)}</select></Field><Field label="Account active"><label className="toggle-field"><input type="checkbox" name="status" defaultChecked/><span>Active account (untick to block login)</span></label></Field></div></>}
       {modal.type === 'department' && <div className="form-grid"><Field label="Department name *"><input name="name" required placeholder="e.g. Dermatology"/></Field><Field label="Department head"><input name="head" placeholder="Doctor / department lead"/></Field><Field label="Location / floor"><input name="floor" placeholder="e.g. OPD · Level 2"/></Field></div>}
-      {modal.type === 'schedule' && <div className="form-grid two-col"><Field label="Staff / doctor name *"><input name="name" required placeholder="Name shown on the rota"/></Field><Field label="Role *"><select name="role" defaultValue="Doctor">{roles.filter((r) => !['Admin', 'Patient'].includes(r)).map((r) => <option key={r} value={r}>{rolePortalByRole[r]?.label || r}</option>)}</select></Field><Field label="Department *"><select name="department" defaultValue={db.departments[0]?.name}>{db.departments.map((d) => <option key={d.id}>{d.name}</option>)}<option>Dispensary</option><option>Central Store</option><option>Finance</option></select></Field><Field label="Weekday *"><select name="day" defaultValue="Monday">{['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'].map((d) => <option key={d}>{d}</option>)}</select></Field><Field label="Shift hours *"><input name="time" required placeholder="09:00 – 17:00"/></Field><Field label="Location / room"><input name="location" placeholder="Clinic or department location"/></Field></div>}
+      {modal.type === 'schedule' && <div className="form-grid two-col"><Field label="Assign schedule to *"><select name="profileRef" required defaultValue=""><option value="">Select an active staff / doctor login</option><optgroup label="Doctors">{db.doctors.filter((doctor) => users.some((user) => String(user.doctorId || '') === String(doctor.id) && user.status === 'Active')).map((doctor) => <option key={doctor.id} value={`doctor:${doctor.id}`}>{doctor.name} · {doctor.department}</option>)}</optgroup><optgroup label="Staff">{db.staff.filter((staff) => users.some((user) => String(user.staffId || '') === String(staff.id) && user.status === 'Active')).map((staff) => <option key={staff.id} value={`staff:${staff.id}`}>{staff.name} · {rolePortalByRole[staff.role]?.label || staff.role}</option>)}</optgroup></select></Field><Field label="Weekday *"><select name="day" defaultValue="Monday">{['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'].map((d) => <option key={d}>{d}</option>)}</select></Field><Field label="Shift hours *"><input name="time" required placeholder="09:00 – 17:00"/></Field><Field label="Location / room"><input name="location" placeholder="Clinic or department location"/></Field><div className="span-two role-note"><ShieldCheck size={15}/><span>Only active accounts linked to a staff or doctor profile are listed. The assigned user will see this shift on their dashboard; other users cannot view it.</span></div></div>}
       {modal.type === 'settings' && <><div className="settings-callout"><div className="settings-callout-icon"><CreditCard size={18}/></div><div><strong>Global billing defaults</strong><p>Applied at the time a patient is discharged and a new bill is generated. Existing invoices do not change.</p></div></div><div className="form-grid two-col"><Field label="Facility name *"><input name="hospitalName" required defaultValue={db.config.hospitalName}/></Field><Field label="Tax rate (%) *"><input name="taxPercent" type="number" min="0" max="100" step="0.1" required defaultValue={db.config.taxPercent}/></Field><Field label="Global discount (%) *"><input name="discountPercent" type="number" min="0" max="100" step="0.1" required defaultValue={db.config.discountPercent}/></Field></div></>}
       {modal.type === 'labBooking' && <div className="form-grid two-col"><Field label="Patient ID *"><select name="patientId" required defaultValue=""><option value="">Select patient</option>{db.patients.map((p) => <option key={p.id} value={p.id}>{p.id} · {p.name}</option>)}</select></Field><Field label="Test Code / Test Name *"><select name="testId" required defaultValue=""><option value="">Select investigation</option>{db.tests.map((t) => <option key={t.id} value={t.id}>{t.code || t.id} · {t.name}</option>)}</select></Field><Field label="Booking Date *"><input name="bookingDate" type="date" required defaultValue={todayISO()}/></Field><Field label="Doctor Ref"><select name="doctorId" defaultValue=""><option value="">No referring doctor selected</option>{db.doctors.map((d) => <option key={d.id} value={d.id}>{d.id} · {d.name}</option>)}</select></Field></div>}
       {modal.type === 'payment' && <><div className="settings-callout"><div className="settings-callout-icon"><CreditCard size={18}/></div><div><strong>Invoice {item?.id}</strong><p>Balance due: {currency(Math.max(0, Number(item?.total || 0) - Number(item?.amountPaid || 0)))} · Patient {item?.patientId}</p></div></div><div className="form-grid two-col"><Field label="Amount to pay (₹) *"><input name="amount" type="number" min="0.01" max={Math.max(0, Number(item?.total || 0) - Number(item?.amountPaid || 0))} step="0.01" required defaultValue={Math.max(0, Number(item?.total || 0) - Number(item?.amountPaid || 0)).toFixed(2)}/></Field><Field label="Payment mode *"><select name="paymentMode" defaultValue="UPI"><option>UPI</option><option>Card</option><option>Net Banking</option></select></Field></div><p className="form-footnote"><ShieldCheck size={14}/> This creates a simulated internal authorization token and receipt. It does not debit a real account.</p></>}
@@ -1032,11 +1381,11 @@ function CredentialModal({ notice, onClose }) {
       setCopied(false);
     }
   };
-  return <Modal title="Login credentials created" subtitle="This password is shown only once. Copy it and share it securely with the account holder." onClose={onClose}>
+  return <Modal title={notice.isReset ? 'Temporary password reset' : 'Login credentials created'} subtitle="This password is shown only once. Copy it and share it securely with the account holder." onClose={onClose}>
     <div className="credential-notice">
-      <div className="settings-callout"><div className="settings-callout-icon"><ShieldCheck size={18}/></div><div><strong>{notice.active ? 'Account active' : 'Account created but inactive'}</strong><p>{notice.active ? (notice.forcePasswordChange ? 'The user must change this temporary password at first login.' : 'The account can sign in with these credentials.') : 'The user cannot sign in until an administrator activates the account.'}</p></div></div>
+      <div className="settings-callout"><div className="settings-callout-icon"><ShieldCheck size={18}/></div><div><strong>{notice.active ? (notice.isReset ? 'Password reset · account active' : 'Account active') : (notice.isReset ? 'Password reset · account inactive' : 'Account created but inactive')}</strong><p>{notice.active ? (notice.forcePasswordChange ? 'The user must change this temporary password at first login.' : 'The account can sign in with these credentials.') : 'The user cannot sign in until an administrator activates the account.'}</p></div></div>
       <Field label="Login email"><input readOnly value={notice.email}/></Field>
-      <Field label="Temporary password"><div className="credential-password"><input readOnly type={visible ? 'text' : 'password'} value={notice.password}/><button className="icon-button" type="button" onClick={() => setVisible((v) => !v)} aria-label={visible ? 'Hide password' : 'Show password'}>{visible ? <X size={16}/> : <ShieldCheck size={16}/>}</button></div></Field>
+      <Field label={notice.isReset ? 'New temporary password' : 'Temporary password'}><div className="credential-password"><input readOnly type={visible ? 'text' : 'password'} value={notice.password}/><button className="icon-button" type="button" onClick={() => setVisible((v) => !v)} aria-label={visible ? 'Hide password' : 'Show password'}>{visible ? <X size={16}/> : <ShieldCheck size={16}/>}</button></div></Field>
       <div className="modal-actions"><button type="button" className="button button-outline" onClick={copy}><Copy size={15}/>{copied ? 'Copied' : 'Copy credentials'}</button><button type="button" className="button button-primary" onClick={onClose}>Done <Check size={15}/></button></div>
       {!copied && <p className="form-footnote">Keep credentials private. Do not send them in a public chat or email group.</p>}
     </div>

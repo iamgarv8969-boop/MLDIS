@@ -58,6 +58,7 @@ export async function initializeDatabase() {
       receipt_id: 'VARCHAR(40) NULL', payment_date: 'DATETIME NULL', transaction_type: 'VARCHAR(80) NULL',
     },
     user_accounts: { contact_no: 'VARCHAR(40) NULL', force_password_change: 'TINYINT(1) NOT NULL DEFAULT 0', patient_id: 'VARCHAR(40) NULL', doctor_id: 'VARCHAR(40) NULL' },
+    schedules: { user_id: 'VARCHAR(80) NULL', staff_id: 'VARCHAR(40) NULL', doctor_id: 'VARCHAR(40) NULL' },
   };
   for (const [table, columns] of Object.entries(migrations)) {
     for (const [column, definition] of Object.entries(columns)) {
@@ -216,7 +217,7 @@ export async function loadState() {
     SELECT r.id, r.medicine_id AS medicineId, m.name AS medicineName, r.quantity,
            r.status, r.requested, r.requested_by AS requestedBy
     FROM requisitions r JOIN medicines m ON m.id = r.medicine_id ORDER BY r.requested DESC, r.id`);
-  const [schedules] = await conn.query('SELECT id, name, role, department, day, time, location, status FROM schedules ORDER BY id');
+  const [schedules] = await conn.query('SELECT id, name, role, department, day, time, location, status, user_id AS userId, staff_id AS staffId, doctor_id AS doctorId FROM schedules ORDER BY id');
   const [configRows] = await conn.query('SELECT tax_percent AS taxPercent, discount_percent AS discountPercent, hospital_name AS hospitalName FROM system_config WHERE id = 1 LIMIT 1');
   const [activity] = await conn.query('SELECT id, title, detail, time, kind FROM activity ORDER BY position_no');
 
@@ -389,9 +390,10 @@ export async function saveState(state, options = {}) {
         id: String(r.id), medicine_id: String(r.medicineId), quantity: Math.max(1, Math.trunc(number(r.quantity, 1))),
         status: String(r.status || 'Requested'), requested: date(r.requested), requested_by: text(r.requestedBy),
       })));
-    await insertRows(conn, 'schedules', ['id', 'name', 'role', 'department', 'day', 'time', 'location', 'status'], data.schedules.map((s) => ({
+    await insertRows(conn, 'schedules', ['id', 'name', 'role', 'department', 'day', 'time', 'location', 'status', 'user_id', 'staff_id', 'doctor_id'], data.schedules.map((s) => ({
       id: String(s.id), name: String(s.name || 'Unnamed staff'), role: String(s.role || 'Staff'), department: text(s.department),
       day: text(s.day), time: text(s.time), location: text(s.location), status: text(s.status),
+      user_id: text(s.userId), staff_id: text(s.staffId), doctor_id: text(s.doctorId),
     })));
     await insertRows(conn, 'activity', ['id', 'title', 'detail', 'time', 'kind', 'position_no'], data.activity.map((a, index) => ({
       id: String(a.id || `ACT-${index + 1}`), title: String(a.title || 'Activity'), detail: text(a.detail), time: text(a.time), kind: text(a.kind), position_no: index,

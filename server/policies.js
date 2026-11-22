@@ -1,5 +1,10 @@
 import { z } from 'zod';
 import { ROLES } from './security.js';
+import { canAccessPatientRegistry } from '../shared/permissions.js';
+import { isValidFullName, isValidContactNumber } from '../shared/account-validation.js';
+import { filterSchedulesForUser, isScheduleAssignedToUser } from '../shared/schedule-access.js';
+export { filterSchedulesForUser, isScheduleAssignedToUser } from '../shared/schedule-access.js';
+export { canAccessPatientRegistry };
 
 export const COLLECTIONS = [
   'departments', 'doctors', 'staff', 'tests', 'patients', 'inventory', 'storeInventory',
@@ -11,7 +16,7 @@ export const VISIBLE = {
   Registration: ['patients', 'doctors', 'departments', 'tests', 'labOrders', 'schedules', 'activity'],
   Doctor: ['patients', 'doctors', 'departments', 'tests', 'labOrders', 'prescriptions', 'inventory', 'schedules', 'activity'],
   'Lab Technician': ['patients', 'doctors', 'tests', 'labOrders', 'schedules', 'activity'],
-  'Dispensary Staff': ['patients', 'doctors', 'inventory', 'storeInventory', 'prescriptions', 'bills', 'paymentReceipts', 'requisitions', 'schedules', 'activity'],
+  'Dispensary Staff': ['patients', 'doctors', 'inventory', 'storeInventory', 'prescriptions', 'requisitions', 'schedules', 'activity'],
   'Store Manager': ['inventory', 'storeInventory', 'requisitions', 'schedules', 'activity'],
   'Billing Clerk': ['patients', 'doctors', 'tests', 'prescriptions', 'bills', 'paymentReceipts', 'schedules', 'activity'],
   Patient: ['patients', 'tests', 'labOrders', 'bills', 'paymentReceipts'],
@@ -22,7 +27,7 @@ export const WRITABLE = {
   Registration: ['patients', 'labOrders', 'activity'],
   Doctor: ['patients', 'labOrders', 'prescriptions', 'activity'],
   'Lab Technician': ['labOrders', 'activity'],
-  'Dispensary Staff': ['inventory', 'prescriptions', 'bills', 'requisitions', 'activity'],
+  'Dispensary Staff': ['inventory', 'prescriptions', 'requisitions', 'activity'],
   'Store Manager': ['inventory', 'storeInventory', 'requisitions', 'activity'],
   'Billing Clerk': ['patients', 'bills', 'activity'],
   Patient: [],
@@ -33,7 +38,7 @@ export const CREATE_ROLES = {
   departments: ['Admin'], doctors: ['Admin'], staff: ['Admin'], tests: ['Admin'],
   patients: ['Admin', 'Registration'], inventory: ['Admin', 'Dispensary Staff'],
   storeInventory: ['Admin'], labOrders: ['Admin', 'Registration', 'Doctor', 'Lab Technician'],
-  prescriptions: ['Admin', 'Doctor'], bills: ['Admin', 'Billing Clerk', 'Dispensary Staff'],
+  prescriptions: ['Admin', 'Doctor'], bills: ['Admin', 'Billing Clerk'],
   requisitions: ['Admin', 'Dispensary Staff'], schedules: ['Admin'], activity: [],
 };
 export const UPDATE_ROLES = {
@@ -108,9 +113,12 @@ export function assertAllowedFieldChanges(role, resource, oldItem, newItem) {
     const error = new Error('Billing staff may only mark a patient as Discharged.');
     error.statusCode = 403; error.code = 'INVALID_TRANSITION'; throw error;
   }
-  if (resource === 'prescriptions' && role === 'Dispensary Staff' && newItem.status !== 'Issued') {
-    const error = new Error('Dispensary staff may only issue a pending prescription.');
-    error.statusCode = 403; error.code = 'INVALID_TRANSITION'; throw error;
+  if (resource === 'prescriptions' && role === 'Dispensary Staff' && newItem.status !== oldItem.status) {
+    const transitions = { Pending: ['Issued', 'Cancelled'], Issued: [], Cancelled: [] };
+    if (!(transitions[oldItem.status] || []).includes(newItem.status)) {
+      const error = new Error('Dispensary staff may issue or cancel only a pending prescription.');
+      error.statusCode = 403; error.code = 'INVALID_TRANSITION'; throw error;
+    }
   }
   if (resource === 'labOrders' && role === 'Lab Technician') {
     const transitions = { Pending: ['In Progress'], 'In Progress': ['Reported'], Reported: ['Verified'], Verified: ['Verified'] };
@@ -162,6 +170,8 @@ export function filterStateForRole(state, role, user = null) {
       result[key] = key === 'tests'
         ? (state[key] || []) // Test catalogue contains no patient-specific records.
         : (state[key] || []).filter((row) => key === 'patients' ? String(row.id) === patientId : String(row.patientId) === patientId);
+    } else if (key === 'schedules') {
+      result[key] = filterSchedulesForUser(state, user);
     } else if (role === 'Doctor' && ['patients', 'labOrders', 'prescriptions'].includes(key)) {
       result[key] = doctorId ? (state[key] || []).filter((row) => String(row.doctorId || '') === String(doctorId)) : [];
     } else if (role === 'Lab Technician' && key === 'labOrders') {
@@ -202,12 +212,18 @@ function validateStateEnvelope(incoming) {
 function validateRelationalState(state) {
   const departmentNames = new Set(state.departments.map((d) => String(d.name || '').toLowerCase()));
   const doctorIds = new Set(state.doctors.map((d) => String(d.id)));
+  const staffIds = new Set(state.staff.map((staff) => String(staff.id)));
   const patientIds = new Set(state.patients.map((p) => String(p.id)));
   const testIds = new Set(state.tests.map((t) => String(t.id)));
   const medicineIds = new Set([...state.inventory, ...state.storeInventory].map((m) => String(m.id)));
   const billIds = new Set(state.bills.map((b) => String(b.id)));
   const requireRef = (ok, message) => { if (!ok) throw Object.assign(new Error(message), { statusCode: 422, code: 'REFERENCE_VALIDATION_FAILED' }); };
   for (const doctor of state.doctors) if (doctor.department) requireRef(departmentNames.has(String(doctor.department).toLowerCase()), `Department for doctor ${doctor.id} does not exist.`);
+  for (const schedule of state.schedules || []) {
+    if (schedule.staffId) requireRef(staffIds.has(String(schedule.staffId)), `Assigned staff profile for schedule ${schedule.id} does not exist.`);
+    if (schedule.doctorId) requireRef(doctorIds.has(String(schedule.doctorId)), `Assigned doctor profile for schedule ${schedule.id} does not exist.`);
+    requireRef(!(schedule.staffId && schedule.doctorId), `Schedule ${schedule.id} cannot be linked to both a staff profile and a doctor profile.`);
+  }
   for (const patient of state.patients) {
     if (patient.department) requireRef(departmentNames.has(String(patient.department).toLowerCase()), `Department for patient ${patient.id} does not exist.`);
     if (patient.doctorId) requireRef(doctorIds.has(String(patient.doctorId)), `Doctor for patient ${patient.id} does not exist.`);
@@ -467,6 +483,22 @@ export function mergeStateForRole(current, incoming, role, user = null) {
 
 const optText = (max = 500) => z.string().trim().max(max).nullable().optional();
 const requiredText = (max = 180, min = 1) => z.string().trim().min(min).max(max);
+const fullNameSchema = z.string().trim()
+  .min(1, { message: 'Full Name is required' })
+  .max(180)
+  .refine((value) => value.split(/\s+/).length >= 2, { message: 'Name too short. Enter full name' })
+  .refine(isValidFullName, {
+    message: 'Full Name contains invalid characters. Use letters, spaces, hyphens, apostrophes or initials.',
+  });
+const workEmailSchema = z.string().trim()
+  .min(1, { message: 'Work Email is required' })
+  .email({ message: 'Invalid email format' })
+  .max(254)
+  .transform((value) => value.toLowerCase());
+// Contact numbers must be exactly ten digits, with no country prefix or separators.
+const contactNumberSchema = z.string().trim()
+  .min(1, { message: 'Contact No is required' })
+  .refine(isValidContactNumber, { message: 'Contact No must contain exactly 10 digits. Do not include +91, spaces or symbols.' });
 const numeric = (max = 1_000_000_000) => z.number().finite().min(0).max(max);
 const dateText = z.union([z.string().regex(/^\d{4}-\d{2}-\d{2}$/), z.literal('')]).nullable().optional();
 const roleText = z.enum(ROLES);
@@ -485,30 +517,35 @@ export const RESOURCE_SCHEMAS = {
   requisitions: z.object({ medicineId: requiredText(40), quantity: z.number().int().min(1).max(100000000), status: z.enum(['Requested', 'Fulfilled', 'Cancelled']).optional(), requested: dateText, requestedBy: optText(120) }).strict(),
   bills: z.object({ patientId: requiredText(40), visitType: z.enum(['OPD', 'IPD', 'Emergency']).optional(), date: dateText, items: z.array(billItem).min(1).max(100), payment: z.enum(['Pending', 'Paid', 'Partially Paid', 'Cancelled']).optional(), serviceType: optText(40), amountPaid: numeric().optional(), paymentMode: z.enum(['UPI', 'Card', 'Net Banking']).nullable().optional(), authToken: optText(120), receiptId: optText(40), paymentDate: optText(40), transactionType: optText(80), duplicateOf: optText(40) }).strict(),
   paymentReceipts: z.object({ patientId: requiredText(40), billId: requiredText(40), amountPaid: z.number().finite().positive().max(1_000_000_000), paymentMode: z.enum(['UPI', 'Card', 'Net Banking']), authToken: requiredText(120), paymentDate: requiredText(40), transactionType: z.literal('Bill Settlement'), paymentStatus: z.enum(['Pending', 'Paid', 'Failed']) }).strict(),
-  schedules: z.object({ name: requiredText(180), role: requiredText(80), department: optText(160), day: optText(40), time: optText(80), location: optText(160), status: optText(60) }).strict(),
+  schedules: z.object({ name: requiredText(180), role: requiredText(80), department: optText(160), day: optText(40), time: optText(80), location: optText(160), status: optText(60), userId: optText(80), staffId: optText(40), doctorId: optText(40) }).strict(),
 };
 
 export const USER_CREATE_SCHEMA = z.object({
-  name: z.string().trim().min(1, { message: 'Full Name is required' }).max(180)
-    .refine((value) => value.split(/\s+/).length >= 2, { message: 'Name too short. Enter full name' }),
-  email: z.string().trim().min(1, { message: 'Work Email is required' })
-    .email({ message: 'Invalid email format' }).max(254),
-  password: z.string().max(128).optional().default('').refine((value) => value.length === 0 || value.length >= 8, { message: 'Password too weak. Minimum 8 characters required' }),
+  name: fullNameSchema,
+  email: workEmailSchema,
+  password: z.string().max(128).optional().default('').refine((value) => value.length === 0 || (value.length >= 8 && value.trim().length > 0), { message: 'Password too weak. Minimum 8 characters required' }),
   role: z.string().trim().min(1, { message: 'Please select a Role' }).refine((value) => ROLES.includes(value), { message: 'Please select a Role' }),
   department: z.string().trim().max(160).optional().default(''),
-  contactNo: z.string().trim().min(1, { message: 'Contact No is required' }).max(40),
+  contactNo: contactNumberSchema,
   staffId: optText(40), patientId: optText(40), doctorId: optText(40),
   status: z.enum(['Active', 'Inactive']).default('Active'),
 }).superRefine((value, ctx) => {
   if (value.role === 'Patient') {
     if (!value.patientId) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['patientId'], message: 'Please select a Patient ID' });
+    if (value.staffId) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['staffId'], message: 'Patient accounts cannot be linked to a staff profile.' });
   } else {
     if (!value.department) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['department'], message: 'Please select a Department' });
-    if (value.staffId && value.patientId) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['patientId'], message: 'A staff login cannot also be linked to a patient.' });
+    if (value.patientId) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['patientId'], message: 'Only Patient accounts can be linked to a Patient ID.' });
   }
+  if (value.staffId && value.patientId) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['patientId'], message: 'A staff login cannot also be linked to a patient.' });
   if (value.role === 'Doctor' && !value.doctorId) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['doctorId'], message: 'Please select a Doctor profile' });
   if (value.role !== 'Doctor' && value.doctorId) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['doctorId'], message: 'Only Doctor accounts can be linked to a Doctor profile.' });
 });
-export const USER_UPDATE_SCHEMA = z.object({ name: requiredText(180).optional(), email: z.string().email().max(254).optional(), contactNo: optText(40), status: z.enum(['Active', 'Inactive']).optional() }).strict();
+export const USER_UPDATE_SCHEMA = z.object({
+  name: fullNameSchema.optional(),
+  email: workEmailSchema.optional(),
+  contactNo: contactNumberSchema.optional(),
+  status: z.enum(['Active', 'Inactive']).optional(),
+}).strict();
 export const PASSWORD_SCHEMA = z.object({ currentPassword: z.string().min(1).max(128), newPassword: z.string().min(8).max(128) }).strict();
 export const LOGIN_SCHEMA = z.object({ email: z.string().email().max(254), password: z.string().min(1).max(128), expectedRole: z.enum(ROLES).optional() }).strict();

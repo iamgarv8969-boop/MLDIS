@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { initialData } from '../src/data.js';
-import { canCreate, canUpdate, filterStateForRole, mergeStateForRole, RESOURCE_SCHEMAS, USER_CREATE_SCHEMA, LOGIN_SCHEMA, assertPatientBillOwnership } from '../server/policies.js';
+import { canCreate, canRead, canUpdate, filterStateForRole, mergeStateForRole, RESOURCE_SCHEMAS, USER_CREATE_SCHEMA, USER_UPDATE_SCHEMA, LOGIN_SCHEMA, assertPatientBillOwnership } from '../server/policies.js';
 
 const clone = (value) => structuredClone(value);
 
@@ -37,6 +37,27 @@ test('doctor cannot change a patient phone number through snapshot sync', () => 
   assert.throws(() => mergeStateForRole(current, submitted, 'Doctor', { role: 'Doctor', doctorId: 'DOC-001' }), /cannot change patients field/);
 });
 
+test('dispensary staff can cancel a pending medicine order without changing stock', () => {
+  const current = clone(initialData);
+  const submitted = clone(initialData);
+  const prescription = submitted.prescriptions.find((item) => item.status === 'Pending');
+  assert.ok(prescription, 'sample data contains a pending prescription');
+  const originalStock = current.inventory.find((item) => item.id === prescription.medicineId).stock;
+  prescription.status = 'Cancelled';
+  const result = mergeStateForRole(current, submitted, 'Dispensary Staff');
+  assert.equal(result.prescriptions.find((item) => item.id === prescription.id).status, 'Cancelled');
+  assert.equal(result.inventory.find((item) => item.id === prescription.medicineId).stock, originalStock);
+});
+
+test('dispensary staff cannot cancel an already issued medicine order', () => {
+  const current = clone(initialData);
+  const issued = current.prescriptions.find((item) => item.status === 'Issued');
+  assert.ok(issued, 'sample data contains an issued prescription');
+  const submitted = clone(current);
+  submitted.prescriptions.find((item) => item.id === issued.id).status = 'Cancelled';
+  assert.throws(() => mergeStateForRole(current, submitted, 'Dispensary Staff'), /issue or cancel only a pending prescription/);
+});
+
 test('lab technician cannot skip an investigation status stage', () => {
   const current = clone(initialData);
   const submitted = clone(initialData);
@@ -70,7 +91,21 @@ test('server role matrix blocks out-of-role mutations', () => {
   assert.equal(canUpdate('Billing Clerk', 'prescriptions'), false);
   assert.equal(canUpdate('Lab Technician', 'inventory'), false);
   assert.equal(canUpdate('Store Manager', 'bills'), false);
+  assert.equal(canRead('Dispensary Staff', 'bills'), false);
+  assert.equal(canRead('Dispensary Staff', 'paymentReceipts'), false);
+  assert.equal(canCreate('Dispensary Staff', 'bills'), false);
+  assert.equal(canUpdate('Dispensary Staff', 'bills'), false);
   assert.equal(canUpdate('Admin', 'config'), false);
+});
+
+test('dispensary staff cannot view or mutate billing records', () => {
+  const view = filterStateForRole(initialData, 'Dispensary Staff');
+  assert.equal(view.bills.length, 0);
+  assert.equal(view.paymentReceipts.length, 0);
+  assert.equal(canRead('Dispensary Staff', 'bills'), false);
+  assert.equal(canRead('Dispensary Staff', 'paymentReceipts'), false);
+  assert.equal(canCreate('Dispensary Staff', 'bills'), false);
+  assert.equal(canUpdate('Dispensary Staff', 'bills'), false);
 });
 
 test('omitting a row from a non-admin snapshot cannot delete that row', () => {
@@ -225,3 +260,55 @@ test('patient payment ownership guard rejects another patient invoice', () => {
   assert.doesNotThrow(() => assertPatientBillOwnership({ role: 'Patient', patientId: otherBill.patientId }, otherBill));
   assert.doesNotThrow(() => assertPatientBillOwnership({ role: 'Dispensary Staff' }, otherBill));
 });
+
+test('staff account contact number must be exactly 10 digits and an Indian mobile number', () => {
+  const base = { name: 'Priya Sharma', email: 'priya.mobile@mldis.health', password: 'Admin@1234', role: 'Lab Technician', department: 'Laboratory', contactNo: '9876543210', status: 'Active' };
+  for (const contactNo of ['', '79798365', '797983650', '79798365012', '+91 9876543210', '98765 43210', '98765abc10', '1234567890']) {
+    const parsed = USER_CREATE_SCHEMA.safeParse({ ...base, contactNo });
+    assert.equal(parsed.success, false, `Expected ${JSON.stringify(contactNo)} to be rejected`);
+  }
+  assert.equal(USER_CREATE_SCHEMA.safeParse({ ...base, contactNo: '9876543210' }).success, true);
+  assert.equal(USER_CREATE_SCHEMA.safeParse({ ...base, contactNo: '6123456789' }).success, true);
+  assert.match(USER_CREATE_SCHEMA.safeParse({ ...base, contactNo: '79798365' }).error.issues[0].message, /exactly 10 digits/);
+  assert.equal(USER_UPDATE_SCHEMA.safeParse({ contactNo: '9876543210' }).success, true);
+  assert.equal(USER_UPDATE_SCHEMA.safeParse({ contactNo: '79798365' }).success, false);
+});
+
+test('staff account full name rejects numbers and unsupported symbols', () => {
+  const base = { name: 'Priya Sharma', email: 'name.check@mldis.health', password: 'Admin@1234', role: 'Lab Technician', department: 'Laboratory', contactNo: '9876543210', status: 'Active' };
+  assert.equal(USER_CREATE_SCHEMA.safeParse({ ...base, name: 'Priya123 Sharma' }).success, false);
+  assert.equal(USER_CREATE_SCHEMA.safeParse({ ...base, name: 'Priya Sharma!' }).success, false);
+  assert.equal(USER_CREATE_SCHEMA.safeParse({ ...base, name: 'Mary Anne-Smith' }).success, true);
+  assert.equal(USER_CREATE_SCHEMA.safeParse({ ...base, name: 'A' }).error.issues[0].message, 'Name too short. Enter full name');
+});
+
+test('staff account role and role-specific links are validated', () => {
+  const base = { name: 'Ravi Kumar', email: 'role.validation@mldis.health', password: 'Admin@1234', role: 'Registration', department: 'Front desk', contactNo: '9876543210', status: 'Active' };
+  assert.equal(USER_CREATE_SCHEMA.safeParse({ ...base, role: '' }).error.issues[0].message, 'Please select a Role');
+  assert.equal(USER_CREATE_SCHEMA.safeParse({ ...base, role: 'Unknown Role' }).success, false);
+  assert.equal(USER_CREATE_SCHEMA.safeParse({ ...base, department: '' }).error.issues.some((issue) => issue.message === 'Please select a Department'), true);
+  assert.equal(USER_CREATE_SCHEMA.safeParse({ ...base, role: 'Patient', department: '', patientId: initialData.patients[0].id }).success, true);
+  assert.equal(USER_CREATE_SCHEMA.safeParse({ ...base, role: 'Patient', department: '' }).success, false);
+  assert.equal(USER_CREATE_SCHEMA.safeParse({ ...base, role: 'Patient', department: '', patientId: initialData.patients[0].id, staffId: 'STF-001' }).success, false);
+  assert.equal(USER_CREATE_SCHEMA.safeParse({ ...base, patientId: initialData.patients[0].id }).success, false);
+  assert.equal(USER_CREATE_SCHEMA.safeParse({ ...base, role: 'Doctor', department: 'General Medicine' }).success, false);
+  assert.equal(USER_CREATE_SCHEMA.safeParse({ ...base, role: 'Doctor', department: 'General Medicine', doctorId: 'DOC-001' }).success, true);
+  assert.equal(USER_CREATE_SCHEMA.safeParse({ ...base, doctorId: 'DOC-001' }).success, false);
+});
+
+test('staff account password allows auto-generation or 8-128 non-blank characters', () => {
+  const base = { name: 'Priya Sharma', email: 'password.check@mldis.health', role: 'Lab Technician', department: 'Laboratory', contactNo: '9876543210' };
+  assert.equal(USER_CREATE_SCHEMA.safeParse({ ...base, password: '' }).success, true);
+  assert.equal(USER_CREATE_SCHEMA.safeParse({ ...base, password: 'abc' }).success, false);
+  assert.equal(USER_CREATE_SCHEMA.safeParse({ ...base, password: '        ' }).success, false);
+  assert.equal(USER_CREATE_SCHEMA.safeParse({ ...base, password: 'Admin@1234' }).success, true);
+  assert.equal(USER_CREATE_SCHEMA.safeParse({ ...base, password: 'x'.repeat(129) }).success, false);
+});
+
+test('email is trimmed and normalized before account creation', () => {
+  const base = { name: 'Priya Sharma', email: '  PRIYA@MLDIS.HEALTH  ', password: 'Admin@1234', role: 'Lab Technician', department: 'Laboratory', contactNo: '9876543210' };
+  const parsed = USER_CREATE_SCHEMA.safeParse(base);
+  assert.equal(parsed.success, true);
+  assert.equal(parsed.data.email, 'priya@mldis.health');
+});
+
